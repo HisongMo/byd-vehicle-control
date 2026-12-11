@@ -1,0 +1,24 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+def gatewayDir = file('gateway')
+def requestedDir = gradle.startParameter.projectDir ?: gradle.startParameter.currentDir
+if (requestedDir.canonicalFile == gatewayDir.canonicalFile) {
+    rootProject.name = 'qcby-gateway'
+    rootProject.projectDir = gatewayDir
+} else {
+    dependencyResolutionManagement {
+        repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+        repositories {
+            google()
+            mavenCentral()
+        }
+    }
+    rootProject.name = 'VehicleControl'
+    include ':app'
+}

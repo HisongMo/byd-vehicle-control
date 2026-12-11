@@ -1,0 +1,85 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenCentral()
+}
+
+configurations {
+    kotlinCompiler
+}
+
+def kotlinVersion = '2.0.21'
+def kotlinLib = providers.gradleProperty('kotlinLib').orNull
+def jsonJar = providers.gradleProperty('jsonJar').orNull
+dependencies {
+    if (kotlinLib) {
+        kotlinCompiler fileTree(kotlinLib) { include '*.jar' }
+        implementation files("$kotlinLib/kotlin-stdlib-${kotlinVersion}.jar")
+    } else {
+        kotlinCompiler "org.jetbrains.kotlin:kotlin-compiler-embeddable:$kotlinVersion"
+        implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
+    }
+    if (jsonJar) implementation files(jsonJar)
+    else implementation 'org.json:json:20240303'
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(17)
+}
+
+def shared = '../app/src/main'
+sourceSets.main {
+    java.srcDir "$shared/java"
+    java.include 'com/qcby/vehiclecontrol/VehicleApi.java', 'com/qcby/vehiclecontrol/VehicleStatus.java',
+        'com/qcby/vehiclecontrol/Gateway*.java'
+    resources.srcDir "$shared/resources"
+}
+
+def kotlinSources = fileTree("$shared/java") {
+    include 'dev/vehiclebridge/byd/protocol/*.kt', 'com/qcby/vehiclecontrol/LocalAccount.kt'
+}
+def kotlinClasses = layout.buildDirectory.dir('classes/kotlin/main')
+tasks.register('compileKotlin', JavaExec) {
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    mainClass = 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
+    classpath = configurations.kotlinCompiler
+    inputs.files(kotlinSources, sourceSets.main.java, configurations.compileClasspath)
+    outputs.dir(kotlinClasses)
+    doFirst {
+        args '-no-stdlib', '-no-reflect', '-jvm-target', '17',
+            '-classpath', configurations.compileClasspath.asPath, '-d', kotlinClasses.get().asFile.absolutePath
+        args kotlinSources.files.collect { it.absolutePath }
+        args sourceSets.main.java.files.collect { it.absolutePath }
+    }
+}
+sourceSets.main.output.dir(kotlinClasses, builtBy: 'compileKotlin')
+
+tasks.named('compileJava', JavaCompile) {
+    dependsOn 'compileKotlin'
+    classpath += files(kotlinClasses)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.register('gatewayJar', Jar) {
+    dependsOn classes
+    archiveFileName = 'qcby-gateway.jar'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest.attributes 'Main-Class': 'com.qcby.vehiclecontrol.Gateway'
+    from sourceSets.main.output
+    from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+    from("$shared/assets/licenses/byd-android-MIT.txt") { into 'META-INF/licenses' }
+    exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', '**/module-info.class'
+}
+
+tasks.register('gatewayBundle', Tar) {
+    archiveFileName = 'qcby-gateway-linux.tar.gz'
+    destinationDirectory = layout.buildDirectory.dir('distributions')
+    compression = Compression.GZIP
+    from tasks.named('gatewayJar', Jar)
+    from '../README.md'
+}

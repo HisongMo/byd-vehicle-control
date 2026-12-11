@@ -1,0 +1,392 @@
+#include "sdkconfig.h"
+
+#if CONFIG_QCBY_VEHICLE_STATUS
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ble_monitor.h"
+#include "byd_legacy_table.h"
+#include "cJSON.h"
+#include "esp_timer.h"
+#include "event_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "local_admin.h"
+#include "vehicle_control.h"
+#include "vehicle_status.h"
+
+#define COMMANDS_URL GATEWAY_URL "/v1/commands"
+#define POLL_INTERVAL_US INT64_C(2000000)
+#define COMMAND_DEADLINE_US INT64_C(90000000)
+
+static TaskHandle_t executor;
+static SemaphoreHandle_t cloud_mutex;
+static struct {
+    vehicle_command_t command;
+    const char *channel;
+    bool online, pending;
+} handoff;
+
+typedef struct {
+    const char *action;
+    const char *label;
+    uint8_t cmd;
+} control_action_t;
+
+static const control_action_t actions[] = {
+    { "unlock", "解锁", BYD_CMD_UNLOCK },
+    { "lock", "锁车", BYD_CMD_LOCK },
+};
+
+static const control_action_t *find_action(const char *action)
+{
+    if (!action) return NULL;
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+        if (strcmp(action, actions[i].action) == 0) return &actions[i];
+    }
+    return NULL;
+}
+
+const char *vehicle_control_action(const char *action)
+{
+    const control_action_t *entry = find_action(action);
+    return entry ? entry->action : NULL;
+}
+
+static const char *action_label(const char *action)
+{
+    const control_action_t *entry = find_action(action);
+    return entry ? entry->label : "控车";
+}
+
+static bool auto_valid(const vehicle_command_t *command, const char **reason)
+{
+    return !command->automatic.presence_session || ble_monitor_can_submit_auto(&command->automatic, command->action, reason);
+}
+
+static void report_result(const vehicle_command_t *command, const char *channel,
+                          const char *state, const char *reason)
+{
+    const char *source = command->automatic.presence_session ? "自动" : "手动";
+    char level = strcmp(state, "confirmed") == 0 ? 'I' : 'W';
+    // The BLE executor already persists each failed attempt with its stage diagnostics.
+    if (level == 'W' && strcmp(channel, "ble") == 0) {
+        event_log_add("ctrl", level, "%s%s [ble] %s (%s)", source, action_label(command->action), state, reason);
+    } else if (strcmp(channel, "ble") == 0) {
+        byd_legacy_progress_t progress;
+        byd_legacy_get_progress(&progress);
+        event_log_add_critical("ctrl", level, "%s%s [ble] %s (%s, %s=%d, %" PRId64 "ms)",
+                               source, action_label(command->action), state, reason,
+                               progress.preconn_hit ? "preconn" : "cached",
+                               progress.preconn_hit || progress.cached, progress.last_ms);
+    } else {
+        event_log_add_critical("ctrl", level, "%s%s [%s] %s (%s)", source, action_label(command->action),
+                               channel[0] ? channel : "-", state, reason && reason[0] ? reason : "-");
+    }
+    local_admin_control_update(state, reason, false);
+}
+
+static bool queue_cloud(const vehicle_command_t *command, const char *channel)
+{
+    xSemaphoreTake(cloud_mutex, portMAX_DELAY);
+    bool queued = handoff.online && !handoff.pending;
+    if (queued) {
+        handoff.command = *command;
+        handoff.channel = channel;
+        handoff.pending = true;
+    }
+    xSemaphoreGive(cloud_mutex);
+    if (queued) local_admin_wake_work();
+    return queued;
+}
+
+static void route(const vehicle_command_t *command)
+{
+    if (esp_timer_get_time() >= command->queue_deadline_us) {
+        report_result(command, "", "not_sent", "queue_expired");
+        return;
+    }
+    const control_action_t *action = find_action(command->action);
+    if (!action) {
+        report_result(command, "", "not_sent", "invalid_action");
+        return;
+    }
+    const char *reason = "signal_changed";
+    if (!auto_valid(command, &reason)) {
+        report_result(command, "", "not_sent", reason);
+        return;
+    }
+
+    byd_legacy_config_status_t legacy;
+    byd_legacy_get_config(&legacy);
+    const bool attempt_ble = legacy.mode != BYD_CLOUD_ONLY && legacy.ready;
+    const char *channel = "";
+    if (attempt_ble) {
+        channel = "ble";
+        local_admin_control_channel(channel);
+        local_admin_control_update("ble_running", "", true);
+        uint8_t reject_code = 0;
+        byd_ble_result_t result = byd_legacy_execute(action->cmd,
+                                                   command->automatic.presence_session ? &command->automatic : NULL,
+                                                   command->action,
+                                                   &reason, &reject_code);
+        switch (result) {
+        case BLE_CTRL_OK:
+            report_result(command, channel, "confirmed", reason);
+            return;
+        case BLE_CTRL_TX_NO_ACK:
+            report_result(command, channel, "unknown", reason);
+            return;
+        case BLE_CTRL_REJECTED:
+            local_admin_control_rejected(reject_code);
+            report_result(command, channel, "blocked", reason);
+            return;
+        case BLE_CTRL_AUTH_REJECTED:
+        case BLE_CTRL_CANCELLED:
+            report_result(command, channel, "not_sent", reason);
+            return;
+        case BLE_CTRL_FAIL_BEFORE_TX:
+            if (!byd_legacy_may_fallback(legacy.mode, result)) {
+                report_result(command, channel, "not_sent", reason);
+                return;
+            }
+            break;
+        }
+    } else if (legacy.mode == BYD_BLE_ONLY) {
+        report_result(command, "", "not_sent", "ble_not_ready");
+        return;
+    }
+
+    const char *cloud_error = local_admin_cloud_error(command->token_revision);
+    if (cloud_error) {
+        report_result(command, channel, "not_sent", attempt_ble ? reason : cloud_error);
+        return;
+    }
+    if (!attempt_ble && legacy.mode == BYD_BLE_FIRST) {
+        event_log_add("ctrl", 'I', "老钥匙蓝牙未就绪，准备使用 4G");
+    }
+    if (attempt_ble && !auto_valid(command, &reason)) {
+        report_result(command, channel, "not_sent", reason);
+        return;
+    }
+    const char *next = legacy.mode == BYD_CLOUD_ONLY ? "cloud" : "cloud_fallback";
+    if (!queue_cloud(command, next)) report_result(command, channel, "not_sent", "device_offline");
+}
+
+static void control_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        vehicle_command_t command;
+        while (local_admin_take_control(&command)) route(&command);
+    }
+}
+
+void vehicle_control_start(void)
+{
+    cloud_mutex = xSemaphoreCreateMutex();
+    configASSERT(cloud_mutex);
+    ESP_ERROR_CHECK(xTaskCreate(control_worker, "vehicle_ctrl", 4096, NULL, 4, &executor) == pdPASS ?
+                    ESP_OK : ESP_ERR_NO_MEM);
+    vehicle_control_wake();
+}
+
+void vehicle_control_wake(void)
+{
+    if (executor) xTaskNotifyGive(executor);
+}
+
+// HTTPS client, token changes and receipt polling remain on the PPP task.
+static struct {
+    vehicle_command_t command;
+    int64_t deadline;
+    int64_t next_poll;
+    bool active;
+    unsigned transport_failures;
+    bool reconnect_needed;
+    const char *channel;
+} tracking;
+
+static void finish(const char *state, const char *reason)
+{
+    tracking.active = false;
+    tracking.transport_failures = 0;
+    report_result(&tracking.command, tracking.channel, state, reason);
+}
+
+void vehicle_control_set_cloud_online(bool online)
+{
+    xSemaphoreTake(cloud_mutex, portMAX_DELAY);
+    handoff.online = online;
+    bool dropped = !online && handoff.pending;
+    vehicle_command_t command = handoff.command;
+    if (dropped) handoff.pending = false;
+    xSemaphoreGive(cloud_mutex);
+    if (dropped) report_result(&command, "", "not_sent", "device_offline");
+    if (!online && tracking.active) finish("unknown", "device_offline");
+}
+
+bool vehicle_control_take_reconnect(void)
+{
+    bool needed = tracking.reconnect_needed;
+    tracking.reconnect_needed = false;
+    return needed;
+}
+
+void vehicle_control_token_changed(void)
+{
+    if (tracking.active) finish("unknown", "token_changed");
+}
+
+static const char *gateway_reason(const char *value)
+{
+    static const char *const known[] = {
+        "vehicle_status_confirmed", "stationary_not_confirmed", "precheck_rejected",
+        "precheck_unavailable", "invalid_report_time", "vehicle_selection_required",
+        "vehicle_not_found", "vehicle_busy", "account_not_configured", "unauthorized",
+        "target_state_unconfirmed", "gateway_interrupted", "gateway_error",
+        "id_used_for_different_action",
+    };
+    if (value) {
+        for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+            if (strcmp(value, known[i]) == 0) return known[i];
+        }
+    }
+    return "gateway_response";
+}
+
+static void interpret_response(int status, const char *json, bool submission)
+{
+    cJSON *response = json ? cJSON_ParseWithLengthOpts(json, strlen(json) + 1, NULL, true) : NULL;
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response, "id"));
+    const char *action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response, "action"));
+    const char *state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response, "state"));
+    const char *reason = gateway_reason(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response,
+                                            status >= 400 ? "error" : "reason")));
+    if ((status == 200 || status == 202) && id && action && state &&
+            strcmp(id, tracking.command.id) == 0 && strcmp(action, tracking.command.action) == 0) {
+        if (strcmp(state, "in_progress") == 0) {
+            local_admin_control_update("in_progress", "", true);
+        } else if (strcmp(state, "confirmed") == 0) {
+            finish("confirmed", reason);
+        } else if (strcmp(state, "blocked") == 0) {
+            finish("blocked", reason);
+        } else if (strcmp(state, "unconfirmed") == 0) {
+            finish("unconfirmed", reason);
+        } else if (strcmp(state, "unknown") == 0) {
+            finish("unknown", reason);
+        } else {
+            local_admin_control_update("checking", "", true);
+        }
+    } else if (submission && (status == 400 || status == 401 || status == 403 ||
+                              status == 404 || status == 409 || status == 413 || status == 415)) {
+        if (status == 401) local_admin_result("auth_rejected");
+        finish("not_sent", status == 401 || status == 403 ? "gateway_auth_rejected" : reason);
+    } else if (!submission && (status == 401 || status == 403)) {
+        if (status == 401) local_admin_result("auth_rejected");
+        finish("unknown", "lookup_unauthorized");
+    } else {
+        // If the receipt was lost, query the original ID instead of submitting again.
+        local_admin_control_update("checking", "", true);
+    }
+    cJSON_Delete(response);
+}
+
+bool vehicle_control_service(esp_netif_t *ppp)
+{
+    int64_t now = esp_timer_get_time();
+    const char *reply;
+    if (!tracking.active) {
+        xSemaphoreTake(cloud_mutex, portMAX_DELAY);
+        bool pending = handoff.pending;
+        tracking.command = handoff.command;
+        tracking.channel = handoff.channel;
+        handoff.pending = false;
+        xSemaphoreGive(cloud_mutex);
+        if (!pending) return false;
+
+        byd_legacy_config_status_t legacy;
+        byd_legacy_get_config(&legacy);
+        const char *cancel_reason = local_admin_cloud_error(tracking.command.token_revision);
+        if (now >= tracking.command.queue_deadline_us) cancel_reason = "queue_expired";
+        byd_legacy_mode_t expected_mode = strcmp(tracking.channel, "cloud") == 0 ? BYD_CLOUD_ONLY : BYD_BLE_FIRST;
+        if (legacy.mode != expected_mode) {
+            cancel_reason = "mode_changed";
+        }
+        if (cancel_reason || !auto_valid(&tracking.command, &cancel_reason)) {
+            report_result(&tracking.command, "", "not_sent", cancel_reason);
+            return false;
+        }
+        local_admin_control_channel(tracking.channel);
+        local_admin_control_update("submitting", "", true);
+        if (strcmp(tracking.channel, "cloud_fallback") == 0) {
+            event_log_add_critical("ctrl", 'I', "老钥匙蓝牙未发送，转 4G 执行%s",
+                                   action_label(tracking.command.action));
+        }
+        tracking.active = true;
+        tracking.transport_failures = 0;
+        tracking.deadline = now + COMMAND_DEADLINE_US;
+        const char *src = (tracking.command.source && strcmp(tracking.command.source, "auto") == 0) ? "自动" : "手动";
+        const char *act = strcmp(tracking.command.action, "unlock") == 0 ? "解锁" : "锁车";
+        event_log_add("ctrl", 'I', "提交%s%s指令 (id=%.8s)", src, act, tracking.command.id);
+        char payload[90];
+        snprintf(payload, sizeof(payload), "{\"id\":\"%s\",\"action\":\"%s\"}",
+                 tracking.command.id, tracking.command.action);
+        int64_t submit_t0 = esp_timer_get_time();
+        if (!auto_valid(&tracking.command, &cancel_reason)) {
+            finish("not_sent", cancel_reason);
+            return false;
+        }
+        int status = vehicle_gateway_request(ppp, COMMANDS_URL, payload, 12000, &tracking.command, &reply);
+        int64_t submit_ms = (esp_timer_get_time() - submit_t0) / 1000;
+        if (status == GATEWAY_SUBMIT_CANCELLED) {
+            finish("not_sent", vehicle_gateway_last_error());
+            return false;
+        }
+        if (status >= 200 && status < 300) {
+            event_log_add("ctrl", 'I', "网关响应%s%s (HTTP %d, %" PRId64 "ms)", src, act, status, submit_ms);
+        } else if (status == 0) {
+            tracking.transport_failures++;
+            event_log_add_critical("ctrl", 'E', "提交%s%s 4G 失败 (%s, %" PRId64 "ms)",
+                                   src, act, vehicle_gateway_last_error(), submit_ms);
+        } else {
+            event_log_add_critical("ctrl", 'W', "网关拒绝%s%s (HTTP %d, %" PRId64 "ms)",
+                                   src, act, status, submit_ms);
+        }
+        interpret_response(status, reply, true);
+        tracking.next_poll = esp_timer_get_time() + POLL_INTERVAL_US;
+        return tracking.active;
+    }
+    if (now >= tracking.deadline) {
+        finish("unknown", "result_timeout");
+        return false;
+    }
+    if (now >= tracking.next_poll) {
+        char url[sizeof(COMMANDS_URL) + sizeof(tracking.command.id)];
+        snprintf(url, sizeof(url), "%s/%s", COMMANDS_URL, tracking.command.id);
+        int64_t poll_t0 = esp_timer_get_time();
+        int status = vehicle_gateway_request(ppp, url, NULL, 8000, NULL, &reply);
+        int64_t poll_ms = (esp_timer_get_time() - poll_t0) / 1000;
+        if (status == 0) {
+            tracking.transport_failures++;
+            if (tracking.transport_failures == 1) {
+                event_log_add_critical("ctrl", 'W', "查控车结果 4G 失败 (%s, %" PRId64 "ms)",
+                                       vehicle_gateway_last_error(), poll_ms);
+            }
+            if (tracking.transport_failures >= 3) {
+                tracking.reconnect_needed = true;
+                finish("unknown", "device_offline");
+                return false;
+            }
+        } else {
+            tracking.transport_failures = 0;
+        }
+        interpret_response(status, reply, false);
+        tracking.next_poll = esp_timer_get_time() + POLL_INTERVAL_US;
+    }
+    return tracking.active;
+}
+#endif

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>车控网关 · 管理后台</title>
+  <link rel="stylesheet" href="admin.css">
+  <script src="admin.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="wrap bar-content">
+      <span class="brand">车控网关</span>
+      <button class="secondary" type="button" id="logout" hidden>退出登录</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="login" class="panel login" hidden>
+      <h1>登录管理后台</h1>
+      <form id="login-form">
+        <label for="admin-password">管理员密码</label>
+        <input id="admin-password" type="password" autocomplete="current-password" maxlength="256" required>
+        <div class="actions"><button type="submit">登录</button></div>
+        <p id="login-note" class="note" role="status"></p>
+      </form>
+    </section>
+
+    <div id="dashboard" hidden>
+      <h1>管理后台</h1>
+      <div class="panels">
+        <section class="panel" aria-labelledby="account-heading">
+          <div class="panel-heading">
+            <h2 id="account-heading">比亚迪账号</h2>
+            <span id="account-state" class="state"></span>
+          </div>
+          <form id="account-form" autocomplete="off">
+            <div class="field">
+              <label for="username">账号或手机号</label>
+              <input id="username" maxlength="128" required>
+            </div>
+            <div class="field">
+              <label for="password">登录密码</label>
+              <input id="password" type="password" autocomplete="new-password" maxlength="256">
+            </div>
+            <div class="field">
+              <label for="pin">操作 PIN</label>
+              <input id="pin" type="password" inputmode="numeric" autocomplete="new-password" pattern="[0-9]{6}" maxlength="6">
+            </div>
+            <label class="check"><input id="authorized" type="checkbox"> 使用授权账号</label>
+            <div class="field">
+              <label for="vin">车辆 VIN <span class="hint">· 账号有多辆车时填写</span></label>
+              <input id="vin" maxlength="17" pattern="[A-HJ-NPR-Za-hj-npr-z0-9]{17}" autocapitalize="characters" spellcheck="false">
+            </div>
+            <div class="actions">
+              <button type="submit">校验并保存</button>
+              <button type="button" class="secondary" id="check-status">读取车况</button>
+            </div>
+            <p id="account-note" class="note" role="status"></p>
+          </form>
+          <div class="monitor" aria-labelledby="monitor-heading">
+            <h3 id="monitor-heading">自动账号检查</h3>
+            <p id="account-health" class="note" role="status"></p>
+            <p id="account-notification" class="hint"></p>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="token-heading">
+          <div class="panel-heading">
+            <h2 id="token-heading">设备访问令牌</h2>
+            <span id="token-state" class="state"></span>
+          </div>
+          <p class="hint">将令牌配置到 ESP32，用于读取车况和提交控车请求。令牌只在生成时显示。</p>
+          <div class="actions"><button type="button" id="generate-token">生成令牌</button></div>
+          <div id="token-reveal" class="field" hidden>
+            <label for="token">新令牌</label>
+            <input id="token" class="token" type="text" readonly spellcheck="false">
+            <div class="actions"><button type="button" class="secondary" id="copy-token">复制令牌</button></div>
+          </div>
+          <p id="token-note" class="note" role="status"></p>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

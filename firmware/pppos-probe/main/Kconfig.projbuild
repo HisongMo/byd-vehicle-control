@@ -1,0 +1,14 @@
+menu "QCBY board application"
+
+    config QCBY_VEHICLE_STATUS
+        bool "Poll vehicle status using a token supplied over USB"
+        default n
+
+    config QCBY_GATEWAY_URL
+        string "Gateway HTTPS base URL"
+        default "https://gateway.example.com/byd"
+        help
+            Set your self-hosted gateway URL, including any path prefix,
+            without a trailing slash.
+
+endmenu

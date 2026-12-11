@@ -1,0 +1,1065 @@
+#include "sdkconfig.h"
+
+#if CONFIG_QCBY_VEHICLE_STATUS
+#include "byd_legacy_ble.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ble_monitor.h"
+#include "byd_legacy_frames.h"
+#include "byd_legacy_table.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "event_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "host/ble_hs.h"
+#include "mbedtls/platform_util.h"
+#include "nimble/nimble_port.h"
+#include "os/os_mbuf.h"
+
+#define SESSION_MS 15000
+#define CONNECT_MS 6000
+#define INITIATE_MS 3000
+#define DISCOVER_MS 6000
+#define HOST_WRITE_MS 250
+#define REPLY_MS 2500
+#define RETRY_MIN_MS 4000
+#define RETRY_DELAY_MS 250
+#define CLOSE_RESERVE_MS 250
+#define CLOSE_MAX_MS 2400
+#define IDLE_MS 45000
+#define RESIDENCE_MS 120000
+#define PRECONNECT_COOLDOWN_MS 60000
+
+static const char *const TAG = "byd_legacy";
+
+static const ble_uuid128_t service = BLE_UUID128_INIT(
+    0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x4f, 0x54, 0x55, 0x41, 0x20, 0x44, 0x59, 0x42);
+static const ble_uuid16_t service_legacy = BLE_UUID16_INIT(0x3008);
+static const ble_uuid128_t service_legacy_full = BLE_UUID128_INIT(
+    0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x08, 0x30, 0x00, 0x00);
+static const ble_uuid128_t tx_uuid = BLE_UUID128_INIT(
+    0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x4f, 0x54, 0x55, 0x41, 0x02, 0x00, 0x59, 0x42);
+static const ble_uuid128_t rx_uuid = BLE_UUID128_INIT(
+    0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x4f, 0x54, 0x55, 0x41, 0x03, 0x00, 0x59, 0x42);
+static const ble_uuid16_t cccd_uuid = BLE_UUID16_INIT(0x2902);
+
+typedef enum { LINK, LINK_LOST, SERVICE, CHARACTERS, DESCRIPTOR, SUBSCRIBED, REPLY, CANCEL } event_kind_t;
+typedef struct {
+    event_kind_t kind;
+    int status;
+    uint16_t first, second, third;
+    uint8_t reply[BYD_REPLY_LEN];
+    int64_t arrived_ms;
+} link_event_t;
+
+typedef struct {
+    const char *reason;
+    int rc;
+    bool cached, retryable, stale_cache, version_ok;
+} attempt_t;
+
+static QueueHandle_t events;
+static SemaphoreHandle_t closed, written, progress_mutex, link_mutex;
+static TaskHandle_t preconnect_task;
+static struct ble_npl_event start_event, stop_event, write_event;
+static struct ble_npl_callout close_watchdog;
+static bool cleanup_pending; // Protected by link_mutex, as is the authenticated session.
+static atomic_bool car_connected;
+static atomic_uint disconnect_epoch, observed_presence, suppressed_presence;
+static ble_store_read_fn *phone_store_read;
+static byd_legacy_progress_t progress = {
+    .stage = "idle", .last_channel = "", .last_error = "",
+};
+
+// Initialized by the executor before queueing start_event, then read only on the host.
+static struct {
+    ble_addr_t peer;
+    uint16_t cached_rx;
+    int64_t connect_deadline;
+    uintptr_t id;
+    unsigned epoch;
+} request;
+
+static struct {
+    uint16_t conn, tx;
+    uint8_t seed[16];
+    int64_t hard_deadline, idle_deadline;
+    bool open, ready, cached;
+} session;
+
+// The host checks the connection immediately before writing. In a two-link
+// system a disconnected handle can be reassigned while a task is preempted.
+static struct {
+    uint16_t conn, handle, len;
+    uint8_t frame[BYD_FRAME_LEN];
+    uintptr_t id;
+    unsigned epoch;
+    int64_t deadline, sent_at;
+    ble_auto_request_t automatic;
+    const char *action;
+    const char *cancel_reason;
+    int rc;
+} tx_request;
+static uint16_t counter = 1;
+static unsigned attempted_presence;
+static unsigned auth_rejected_presence, auth_rejected_epoch;
+static int64_t preconnect_after_ms, auth_rejected_ms = -1;
+
+// The following state belongs to the NimBLE host task.
+static struct {
+    uintptr_t id;
+    uint16_t conn, start, end, tx, rx, rx_end, cccd;
+    bool searching, connecting, closing;
+    ble_addr_t peer_id;
+    byd_legacy_rx_t parser;
+} host = { .conn = BLE_HS_CONN_HANDLE_NONE };
+
+static int gap_event(struct ble_gap_event *event, void *arg);
+static void post_event(event_kind_t kind, int status, uint16_t first, uint16_t second);
+
+static int read_bond(int obj_type, const union ble_store_key *key, union ble_store_value *value)
+{
+    // Ignore the car's SMP Security Request while allowing phone bond lookups.
+    if (obj_type == BLE_STORE_OBJ_TYPE_PEER_SEC && host.conn != BLE_HS_CONN_HANDLE_NONE &&
+            (ble_addr_cmp(&key->sec.peer_addr, &request.peer) == 0 ||
+             ble_addr_cmp(&key->sec.peer_addr, &host.peer_id) == 0)) return BLE_HS_EAUTHEN;
+    return phone_store_read ? phone_store_read(obj_type, key, value) : BLE_HS_ENOTSUP;
+}
+
+static int64_t now_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+static int64_t step_deadline(int64_t deadline, unsigned ms)
+{
+    int64_t step = now_ms() + ms;
+    return step < deadline ? step : deadline;
+}
+
+static bool cancelled(unsigned epoch)
+{
+    return epoch != atomic_load(&disconnect_epoch);
+}
+
+void byd_legacy_preconnect_wake(void)
+{
+    if (preconnect_task) xTaskNotifyGive(preconnect_task);
+}
+
+void byd_legacy_phone_seen(uint32_t presence)
+{
+    if (atomic_exchange(&observed_presence, presence) != presence) byd_legacy_preconnect_wake();
+}
+
+void byd_legacy_disconnect(void)
+{
+    atomic_store(&suppressed_presence, atomic_load(&observed_presence));
+    atomic_fetch_add(&disconnect_epoch, 1);
+    post_event(CANCEL, 0, 0, 0);
+    byd_legacy_preconnect_wake();
+}
+
+void byd_legacy_phone_lost(void)
+{
+    byd_legacy_disconnect();
+    atomic_store(&observed_presence, 0);
+}
+
+static void set_stage(const char *stage)
+{
+    xSemaphoreTake(progress_mutex, portMAX_DELAY);
+    progress.stage = stage;
+    xSemaphoreGive(progress_mutex);
+}
+
+void byd_legacy_get_progress(byd_legacy_progress_t *out)
+{
+    xSemaphoreTake(progress_mutex, portMAX_DELAY);
+    *out = progress;
+    out->connected = atomic_load(&car_connected);
+    out->authenticated = out->authenticated && out->connected;
+    xSemaphoreGive(progress_mutex);
+}
+
+void byd_legacy_note_channel(const char *channel)
+{
+    xSemaphoreTake(progress_mutex, portMAX_DELAY);
+    progress.last_channel = channel;
+    if (strcmp(channel, "ble") != 0) progress.preconn_hit = false;
+    xSemaphoreGive(progress_mutex);
+}
+
+static void post_event(event_kind_t kind, int status, uint16_t first, uint16_t second)
+{
+    link_event_t event = {.kind = kind, .status = status, .first = first, .second = second,
+                          .arrived_ms = now_ms()};
+    xQueueSend(events, &event, 0);
+}
+
+static void complete_close(void)
+{
+    bool requested = host.closing;
+    ble_npl_callout_stop(&close_watchdog);
+    host.id = 0;
+    host.closing = false;
+    host.searching = false;
+    host.connecting = false;
+    host.conn = BLE_HS_CONN_HANDLE_NONE;
+    atomic_store(&car_connected, false);
+    mbedtls_platform_zeroize(&host.parser, sizeof(host.parser));
+    if (requested) xSemaphoreGive(closed);
+}
+
+static void close_timeout(struct ble_npl_event *event)
+{
+    (void)event;
+    if (host.closing) ble_hs_sched_reset(BLE_HS_ECONTROLLER);
+}
+
+void byd_legacy_ble_host_reset(void)
+{
+    if (host.id) {
+        post_event(LINK_LOST, BLE_HS_ENOTCONN, 0, 0);
+        complete_close();
+    }
+    ble_monitor_car_scan(false);
+    ble_monitor_release_scan();
+    byd_legacy_preconnect_wake();
+}
+
+static void stop_on_host(struct ble_npl_event *event)
+{
+    (void)event;
+    // The host reset path may have already discarded the session.
+    if (!host.id) {
+        xSemaphoreGive(closed);
+        return;
+    }
+    host.closing = true;
+    if (host.searching) {
+        host.searching = false;
+        ble_monitor_car_scan(false);
+    }
+    if (host.connecting) ble_gap_conn_cancel();
+    if (host.conn != BLE_HS_CONN_HANDLE_NONE) {
+        int rc = ble_gap_terminate(host.conn, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc == BLE_HS_ENOTCONN) host.conn = BLE_HS_CONN_HANDLE_NONE;
+    }
+    if (!host.connecting && host.conn == BLE_HS_CONN_HANDLE_NONE) {
+        complete_close();
+    } else {
+        ble_npl_callout_reset(&close_watchdog, ble_npl_time_ms_to_ticks32(1500));
+    }
+}
+
+static void start_on_host(struct ble_npl_event *event)
+{
+    (void)event;
+    host.id = request.id;
+    host.start = host.end = host.tx = host.rx_end = host.cccd = 0;
+    host.rx = request.cached_rx;
+    host.parser.len = 0;
+    int64_t remaining = request.connect_deadline - now_ms();
+    if (remaining <= 0 || request.epoch != atomic_load(&disconnect_epoch)) {
+        post_event(LINK, BLE_HS_ETIMEOUT, 0, 0);
+        return;
+    }
+    host.searching = ble_monitor_car_scan(true);
+    if (!host.searching) {
+        ble_monitor_car_scan(false);
+        post_event(LINK, BLE_HS_EBUSY, 0, 0);
+    }
+}
+
+static void write_on_host(struct ble_npl_event *event)
+{
+    (void)event;
+    if (host.id != tx_request.id || host.conn != tx_request.conn || host.closing) {
+        tx_request.rc = BLE_HS_ENOTCONN;
+    } else if (tx_request.automatic.presence_session &&
+               !ble_monitor_can_submit_auto(&tx_request.automatic, tx_request.action, &tx_request.cancel_reason)) {
+        tx_request.rc = BLE_HS_EAPP;
+    } else if ((tx_request.sent_at = now_ms()) >= tx_request.deadline || cancelled(tx_request.epoch)) {
+        tx_request.rc = BLE_HS_ETIMEOUT;
+    } else {
+        tx_request.rc = ble_gattc_write_no_rsp_flat(host.conn, tx_request.handle, tx_request.frame, tx_request.len);
+    }
+    mbedtls_platform_zeroize(tx_request.frame, sizeof(tx_request.frame));
+    xSemaphoreGive(written);
+}
+
+static void on_payload(const uint8_t reply[BYD_REPLY_LEN], void *arg)
+{
+    (void)arg;
+    if (reply[0] != BYD_RSP_VERSION && reply[0] != BYD_RSP_KA &&
+            reply[0] != BYD_RSP_AUTH && reply[0] != BYD_RSP_CONTROL) return;
+    link_event_t event = {.kind = REPLY, .arrived_ms = now_ms()};
+    memcpy(event.reply, reply, sizeof(event.reply));
+    xQueueSend(events, &event, 0);
+}
+
+void byd_legacy_ble_advertisement(const struct ble_gap_disc_desc *disc)
+{
+    if (!host.searching || host.closing || request.epoch != atomic_load(&disconnect_epoch) ||
+            ble_addr_cmp(&disc->addr, &request.peer) != 0 ||
+            (disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_ADV_IND &&
+             disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_DIR_IND)) return;
+
+    int64_t remaining = step_deadline(request.connect_deadline, INITIATE_MS) - now_ms();
+    if (remaining <= 0) return;
+    uint8_t own_addr_type;
+    int rc = ble_monitor_pause_scan(&own_addr_type);
+    if (rc) {
+        host.searching = false;
+        ble_monitor_car_scan(false);
+        post_event(LINK, rc, 0, 0);
+        return;
+    }
+    host.searching = false;
+    struct ble_gap_conn_params params = {
+        .scan_itvl = 0x0060, .scan_window = 0x0030,
+        .itvl_min = BLE_GAP_INITIAL_CONN_ITVL_MIN, .itvl_max = BLE_GAP_INITIAL_CONN_ITVL_MAX,
+        .supervision_timeout = 0x0c80,
+    };
+    rc = ble_gap_connect(own_addr_type, &request.peer, (int32_t)remaining,
+                         &params, gap_event, (void *)host.id);
+    host.connecting = rc == 0;
+    if (rc) {
+        ble_monitor_release_scan();
+        post_event(LINK, rc, 0, 0);
+    }
+}
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    if ((uintptr_t)arg != host.id) return 0;
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        host.connecting = false;
+        if (event->connect.status == 0) {
+            host.conn = event->connect.conn_handle;
+            struct ble_gap_conn_desc desc;
+            host.peer_id = request.peer;
+            if (ble_gap_conn_find(host.conn, &desc) == 0) host.peer_id = desc.peer_id_addr;
+            atomic_store(&car_connected, true);
+        }
+        ble_monitor_release_scan();
+        if (host.closing) {
+            if (host.conn == BLE_HS_CONN_HANDLE_NONE) complete_close();
+            else ble_gap_terminate(host.conn, BLE_ERR_REM_USER_CONN_TERM);
+        } else {
+            post_event(LINK, event->connect.status, host.conn, 0);
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        if (event->disconnect.conn.conn_handle != host.conn) break;
+        host.conn = BLE_HS_CONN_HANDLE_NONE;
+        atomic_store(&car_connected, false);
+        if (host.closing) complete_close();
+        else post_event(LINK_LOST, event->disconnect.reason, 0, 0);
+        byd_legacy_preconnect_wake();
+        break;
+    case BLE_GAP_EVENT_NOTIFY_RX:
+        if (!host.closing && event->notify_rx.conn_handle == host.conn &&
+                event->notify_rx.attr_handle == host.rx) {
+            for (struct os_mbuf *part = event->notify_rx.om; part; part = SLIST_NEXT(part, om_next)) {
+                byd_legacy_rx_feed(&host.parser, part->om_data, part->om_len, on_payload, NULL);
+            }
+        }
+        break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+        return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static bool same_link(uint16_t conn, void *arg)
+{
+    return !host.closing && host.conn == conn && host.id == (uintptr_t)arg;
+}
+
+static int on_service(uint16_t conn, const struct ble_gatt_error *error,
+                      const struct ble_gatt_svc *svc, void *arg)
+{
+    if (!same_link(conn, arg)) return 0;
+    if (error->status == 0 && svc) {
+        host.start = svc->start_handle;
+        host.end = svc->end_handle;
+    } else {
+        post_event(SERVICE, error->status == BLE_HS_EDONE ? 0 : error->status, host.start, host.end);
+    }
+    return 0;
+}
+
+static int on_characteristic(uint16_t conn, const struct ble_gatt_error *error,
+                             const struct ble_gatt_chr *chr, void *arg)
+{
+    if (!same_link(conn, arg)) return 0;
+    if (error->status == 0 && chr) {
+        if (host.rx && host.rx_end == host.end && chr->def_handle > host.rx) {
+            host.rx_end = chr->def_handle - 1;
+        }
+        if (ble_uuid_cmp(&chr->uuid.u, &tx_uuid.u) == 0 && (chr->properties & BLE_GATT_CHR_PROP_WRITE_NO_RSP)) {
+            host.tx = chr->val_handle;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &rx_uuid.u) == 0 && (chr->properties & BLE_GATT_CHR_PROP_NOTIFY)) {
+            host.rx = chr->val_handle;
+            host.rx_end = host.end;
+        }
+    } else {
+        link_event_t done = {
+            .kind = CHARACTERS, .status = error->status == BLE_HS_EDONE ? 0 : error->status,
+            .first = host.tx, .second = host.rx, .third = host.rx_end,
+        };
+        xQueueSend(events, &done, 0);
+    }
+    return 0;
+}
+
+static int on_descriptor(uint16_t conn, const struct ble_gatt_error *error,
+                         uint16_t chr_handle, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    if (!same_link(conn, arg)) return 0;
+    if (error->status == 0 && dsc) {
+        if (chr_handle == host.rx && ble_uuid_cmp(&dsc->uuid.u, &cccd_uuid.u) == 0) host.cccd = dsc->handle;
+    } else {
+        post_event(DESCRIPTOR, error->status == BLE_HS_EDONE ? 0 : error->status, host.cccd, 0);
+    }
+    return 0;
+}
+
+static int on_subscribed(uint16_t conn, const struct ble_gatt_error *error,
+                         struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr;
+    if (same_link(conn, arg)) post_event(SUBSCRIBED, error->status, 0, 0);
+    return 0;
+}
+
+static int wait_event(event_kind_t kind, uint8_t reply_type, int64_t earliest, int64_t deadline,
+                      link_event_t *event)
+{
+    for (;;) {
+        if (cancelled(request.epoch)) return BLE_HS_EAPP;
+        int64_t remaining = deadline - now_ms();
+        if (remaining <= 0 || xQueueReceive(events, event, pdMS_TO_TICKS(remaining) + 1) != pdTRUE) {
+            return BLE_HS_ETIMEOUT;
+        }
+        if (event->kind == LINK_LOST) return event->status ? event->status : BLE_HS_ENOTCONN;
+        if (event->kind == kind && (kind != REPLY ||
+                (event->reply[0] == reply_type && event->arrived_ms >= earliest && event->arrived_ms <= deadline))) {
+            return event->status;
+        }
+    }
+}
+
+static int gatt_completion(int rc, event_kind_t kind, int64_t deadline, link_event_t *event)
+{
+    return rc ? rc : wait_event(kind, 0, 0, deadline, event);
+}
+
+static bool link_failure(attempt_t *attempt, const char *reason, int rc)
+{
+    attempt->reason = reason;
+    attempt->rc = rc;
+    attempt->retryable = true;
+    return false;
+}
+
+static bool discover(uint16_t conn, int64_t total_deadline, byd_legacy_gatt_t *handles, attempt_t *attempt)
+{
+    link_event_t found = {0};
+    void *arg = (void *)request.id;
+    int64_t deadline = step_deadline(total_deadline, DISCOVER_MS);
+    const ble_uuid_t *const services[] = {&service.u, &service_legacy.u, &service_legacy_full.u};
+    for (size_t i = 0; i < sizeof(services) / sizeof(services[0]) && !found.first; ++i) {
+        if (now_ms() >= deadline) return link_failure(attempt, "ble_disc_svc", BLE_HS_ETIMEOUT);
+        int rc = ble_gattc_disc_svc_by_uuid(conn, services[i], on_service, arg);
+        rc = gatt_completion(rc, SERVICE, deadline, &found);
+        if (rc) return link_failure(attempt, "ble_disc_svc", rc);
+    }
+    if (!found.first) return link_failure(attempt, "ble_disc_svc", BLE_HS_ENOENT);
+
+    deadline = step_deadline(total_deadline, DISCOVER_MS);
+    if (now_ms() >= deadline) return link_failure(attempt, "ble_disc_chr", BLE_HS_ETIMEOUT);
+    int rc = ble_gattc_disc_all_chrs(conn, found.first, found.second, on_characteristic, arg);
+    rc = gatt_completion(rc, CHARACTERS, deadline, &found);
+    if (rc || !found.first || !found.second) return link_failure(attempt, "ble_disc_chr", rc ? rc : BLE_HS_ENOENT);
+    handles->tx_handle = found.first;
+    handles->rx_handle = found.second;
+
+    deadline = step_deadline(total_deadline, DISCOVER_MS);
+    if (now_ms() >= deadline) return link_failure(attempt, "ble_disc_dsc", BLE_HS_ETIMEOUT);
+    if (found.second >= found.third) return link_failure(attempt, "ble_disc_dsc", BLE_HS_ENOENT);
+    rc = ble_gattc_disc_all_dscs(conn, found.second, found.third, on_descriptor, arg);
+    rc = gatt_completion(rc, DESCRIPTOR, deadline, &found);
+    if (rc || !found.first) return link_failure(attempt, "ble_disc_dsc", rc ? rc : BLE_HS_ENOENT);
+    handles->cccd_handle = found.first;
+    return true;
+}
+
+static bool subscribe(uint16_t conn, uint16_t cccd, int64_t total_deadline, attempt_t *attempt)
+{
+    const uint8_t enable_notify[] = {1, 0};
+    link_event_t reply;
+    int64_t deadline = step_deadline(total_deadline, REPLY_MS);
+    int rc = now_ms() >= deadline ? BLE_HS_ETIMEOUT :
+        ble_gattc_write_flat(conn, cccd, enable_notify, sizeof(enable_notify), on_subscribed, (void *)request.id);
+    rc = gatt_completion(rc, SUBSCRIBED, deadline, &reply);
+    if (!rc) return true;
+    attempt->stale_cache = attempt->cached;
+    return link_failure(attempt, "ble_cccd", rc);
+}
+
+static bool delay_with_budget(unsigned ms, int64_t deadline)
+{
+    if (cancelled(request.epoch) || now_ms() + ms >= deadline) return false;
+    vTaskDelay(pdMS_TO_TICKS(ms) + 1);
+    return !cancelled(request.epoch) && now_ms() < deadline;
+}
+
+static int submit_frame(uint16_t conn, uint16_t tx, const uint8_t *frame, size_t len,
+                        int64_t deadline, int64_t *sent_at, const ble_auto_request_t *automatic,
+                        const char *action, const char **reason)
+{
+    int64_t write_deadline = step_deadline(deadline, HOST_WRITE_MS);
+    int64_t remaining = write_deadline - now_ms();
+    if (remaining <= 0 || cancelled(request.epoch)) return BLE_HS_ETIMEOUT;
+    if (!atomic_load(&car_connected)) return BLE_HS_ENOTCONN;
+    configASSERT(len <= sizeof(tx_request.frame));
+    xSemaphoreTake(written, 0);
+    tx_request.conn = conn;
+    tx_request.handle = tx;
+    tx_request.len = len;
+    tx_request.id = request.id;
+    tx_request.epoch = request.epoch;
+    tx_request.deadline = write_deadline;
+    tx_request.automatic = automatic ? *automatic : (ble_auto_request_t){0};
+    tx_request.action = action;
+    tx_request.cancel_reason = NULL;
+    memcpy(tx_request.frame, frame, len);
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &write_event);
+    if (xSemaphoreTake(written, pdMS_TO_TICKS(remaining) + 1) != pdTRUE) {
+        // A stalled host might have submitted the frame before the caller timed out.
+        return BLE_HS_EUNKNOWN;
+    }
+    if (sent_at) *sent_at = tx_request.sent_at;
+    if (reason && tx_request.cancel_reason) *reason = tx_request.cancel_reason;
+    return tx_request.rc;
+}
+
+static bool write_frame(uint16_t conn, uint16_t tx, const uint8_t *frame, size_t len, int64_t deadline)
+{
+    return submit_frame(conn, tx, frame, len, deadline, NULL, NULL, NULL, NULL) == 0;
+}
+
+static byd_ble_result_t authenticate(uint16_t conn, uint16_t tx, int64_t deadline,
+                                      const byd_legacy_key_t *key, attempt_t *attempt)
+{
+    byd_ble_result_t result = BLE_CTRL_FAIL_BEFORE_TX;
+    uint8_t frame[BYD_FRAME_LEN];
+    uint8_t *seed = session.seed;
+    link_event_t reply;
+    uint16_t g2;
+    int64_t sent_ms;
+
+    set_stage("wake");
+    attempt->reason = "ble_wake_ver_write";
+    for (unsigned wake = 0; wake < 2; ++wake) {
+        if (!write_frame(conn, tx, byd_legacy_wake, sizeof(byd_legacy_wake), deadline) ||
+                !delay_with_budget(200, deadline)) goto done;
+    }
+
+    set_stage("version");
+    sent_ms = now_ms();
+    if (!write_frame(conn, tx, byd_legacy_version, sizeof(byd_legacy_version), deadline)) goto done;
+    attempt->reason = "ble_wake_ver_timeout";
+    if (wait_event(REPLY, BYD_RSP_VERSION, sent_ms, step_deadline(deadline, REPLY_MS), &reply)) goto done;
+    attempt->reason = "ble_wake_ver_invalid";
+    if (reply.reply[1] != 1) goto done;
+    attempt->version_ok = true;
+
+    set_stage("ka");
+    attempt->reason = "ble_ka_write";
+    if (!delay_with_budget(60, deadline)) goto done;
+    sent_ms = now_ms();
+    if (!write_frame(conn, tx, key->ka, sizeof(key->ka), deadline)) goto done;
+    attempt->reason = "ble_ka_timeout";
+    if (wait_event(REPLY, BYD_RSP_KA, sent_ms, step_deadline(deadline, REPLY_MS), &reply)) goto done;
+    attempt->reason = "ble_ka_invalid";
+    if (!byd_legacy_parse_ka(reply.reply, &g2) || !delay_with_budget(60, deadline) ||
+            !byd_legacy_read_seed(key, g2, seed)) goto done;
+
+    set_stage("auth");
+    attempt->reason = "ble_auth_write";
+    int64_t auth_started = now_ms();
+    byd_build_uid_frame(key->uid11, seed, frame);
+    if (!write_frame(conn, tx, frame, sizeof(frame), deadline) || !delay_with_budget(60, deadline)) goto done;
+    byd_build_pwd_frame(key->pwd14, seed, frame);
+    sent_ms = now_ms();
+    if (!write_frame(conn, tx, frame, sizeof(frame), deadline)) goto done;
+    attempt->reason = "ble_auth_timeout";
+    int64_t auth_deadline = step_deadline(deadline, REPLY_MS);
+    for (;;) {
+        if (wait_event(REPLY, BYD_RSP_AUTH, auth_started, auth_deadline, &reply)) goto done;
+        if (reply.reply[1] != 0xe1 && reply.reply[1] != 0xe2) continue;
+        if (reply.reply[1] == 0xe2 && reply.arrived_ms < sent_ms) continue;
+        if (reply.reply[2] == 0) {
+            attempt->reason = "ble_auth_fail";
+            result = BLE_CTRL_AUTH_REJECTED;
+            goto done;
+        }
+        if (byd_legacy_parse_auth(reply.reply)) break;
+    }
+    int64_t auth_guard = 40 - (now_ms() - sent_ms);
+    if (auth_guard > 0 && !delay_with_budget((unsigned)auth_guard, deadline)) goto done;
+    result = BLE_CTRL_OK;
+    attempt->reason = "ble_authenticated";
+
+done:
+    mbedtls_platform_zeroize(frame, sizeof(frame));
+    return result;
+}
+
+static byd_ble_result_t send_control(const byd_legacy_key_t *key, uint8_t cmd, const ble_auto_request_t *automatic,
+                                     const char *action, int64_t deadline, attempt_t *attempt, uint8_t *reject_code)
+{
+    if (automatic && !ble_monitor_can_submit_auto(automatic, action, &attempt->reason)) {
+        return BLE_CTRL_CANCELLED;
+    }
+    if (cancelled(request.epoch)) {
+        attempt->reason = "ble_cancelled";
+        return BLE_CTRL_CANCELLED;
+    }
+    if (session.hard_deadline < deadline) deadline = session.hard_deadline;
+    if (!atomic_load(&car_connected) || now_ms() >= deadline) {
+        attempt->reason = "ble_link_unavailable";
+        attempt->retryable = true;
+        return BLE_CTRL_FAIL_BEFORE_TX;
+    }
+    // Discard unsolicited or late replies from the idle period before the next frame.
+    xQueueReset(events);
+    set_stage("control");
+    attempt->reason = "ble_write_failed";
+    uint8_t frame[BYD_FRAME_LEN];
+    // The verified old-key client advances its process-wide sequence when it builds a frame.
+    byd_build_ctrl_frame(cmd, counter++, key->uid11, key->pwd14, session.seed, frame);
+    int64_t sent_ms;
+    int rc = submit_frame(session.conn, session.tx, frame, sizeof(frame), deadline, &sent_ms,
+                          automatic, action, &attempt->reason);
+    mbedtls_platform_zeroize(frame, sizeof(frame));
+    if (rc) {
+        attempt->rc = rc;
+        if (rc == BLE_HS_EAPP) return BLE_CTRL_CANCELLED;
+        if (attempt->cached && (rc == BLE_HS_ENOTCONN || rc == BLE_HS_ETIMEOUT || rc == BLE_HS_EUNKNOWN)) {
+            byd_legacy_mark_gatt_suspect();
+        }
+        attempt->retryable = rc == BLE_HS_ENOTCONN;
+        if (rc != BLE_HS_EUNKNOWN) return BLE_CTRL_FAIL_BEFORE_TX;
+        attempt->reason = "ble_ctrl_no_ack";
+        return BLE_CTRL_TX_NO_ACK;
+    }
+    byd_ble_result_t result = BLE_CTRL_TX_NO_ACK;
+    attempt->reason = "ble_ctrl_no_ack";
+    int64_t ack_deadline = sent_ms + REPLY_MS;
+    if (deadline < ack_deadline) ack_deadline = deadline;
+    link_event_t reply;
+    while (!wait_event(REPLY, BYD_RSP_CONTROL, sent_ms, ack_deadline, &reply)) {
+        if (!byd_legacy_parse_control(reply.reply, cmd, reject_code)) continue;
+        result = *reject_code == 1 ? BLE_CTRL_OK : BLE_CTRL_REJECTED;
+        attempt->reason = result == BLE_CTRL_OK ? "ble_ack" : "ble_ctrl_rejected";
+        break;
+    }
+    if (attempt->cached && result == BLE_CTRL_TX_NO_ACK) byd_legacy_mark_gatt_suspect();
+    int64_t guard_remaining = 40 - (now_ms() - sent_ms);
+    if (guard_remaining > 0) delay_with_budget((unsigned)guard_remaining, deadline);
+    return result;
+}
+
+static byd_ble_result_t open_session(const byd_legacy_key_t *key, int64_t deadline, attempt_t *attempt)
+{
+    byd_legacy_gatt_t storage;
+    byd_legacy_gatt_t *handles = &storage;
+    bool use_cache = byd_legacy_get_gatt(handles);
+    attempt->cached = use_cache;
+    request.cached_rx = use_cache ? handles->rx_handle : 0;
+    request.connect_deadline = step_deadline(deadline, CONNECT_MS);
+    if (++request.id == 0) ++request.id;
+    xQueueReset(events);
+    xSemaphoreTake(closed, 0);
+    set_stage("scan_connect");
+    session.open = true;
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &start_event);
+    link_event_t link;
+    int rc = wait_event(LINK, 0, 0, request.connect_deadline, &link);
+    if (rc) {
+        link_failure(attempt, "ble_connect", rc);
+        if (use_cache && (rc == BLE_HS_ENOTCONN || rc == BLE_HS_ETIMEOUT) && !cancelled(request.epoch)) {
+            byd_legacy_mark_gatt_suspect();
+        }
+        return BLE_CTRL_FAIL_BEFORE_TX;
+    }
+
+    session.conn = link.first;
+    session.hard_deadline = link.arrived_ms + RESIDENCE_MS;
+    if (!use_cache) {
+        set_stage("discover");
+        if (!discover(link.first, deadline, handles, attempt)) return BLE_CTRL_FAIL_BEFORE_TX;
+    }
+    set_stage("subscribe");
+    byd_ble_result_t result = BLE_CTRL_FAIL_BEFORE_TX;
+    if (subscribe(link.first, handles->cccd_handle, deadline, attempt)) {
+        result = authenticate(link.first, handles->tx_handle, deadline, key, attempt);
+        if (use_cache && !attempt->version_ok) {
+            attempt->stale_cache = true;
+            attempt->retryable = true;
+        }
+    }
+    if (result == BLE_CTRL_OK) {
+        session.tx = handles->tx_handle;
+        session.ready = true;
+        session.cached = use_cache;
+        xSemaphoreTake(progress_mutex, portMAX_DELAY);
+        progress.authenticated = true;
+        xSemaphoreGive(progress_mutex);
+    }
+    if (attempt->stale_cache && !cancelled(request.epoch)) {
+        byd_legacy_mark_gatt_suspect();
+    } else if (!use_cache && attempt->version_ok && !cancelled(request.epoch)) {
+        esp_err_t err = byd_legacy_save_gatt(handles);
+        if (err != ESP_OK) ESP_LOGW(TAG, "ble_gatt_cache_save(rc=%d)", (int)err);
+    }
+    return result;
+}
+
+static bool close_attempt(int64_t deadline)
+{
+    if (!session.open) return true;
+    set_stage("disconnect");
+    mbedtls_platform_zeroize(&session, sizeof(session));
+    xSemaphoreTake(progress_mutex, portMAX_DELAY);
+    progress.authenticated = false;
+    xSemaphoreGive(progress_mutex);
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &stop_event);
+    int64_t remaining = step_deadline(deadline, CLOSE_MAX_MS) - now_ms();
+    if (xSemaphoreTake(closed, remaining > 0 ? pdMS_TO_TICKS(remaining) : 0) == pdTRUE) return true;
+    cleanup_pending = true;
+    ble_hs_sched_reset(BLE_HS_ECONTROLLER);
+    return false;
+}
+
+static void log_attempt(const attempt_t *attempt, byd_ble_result_t result, uint8_t reject_code,
+                        unsigned retry, bool preconn, int64_t elapsed)
+{
+    char detail[64];
+    if (attempt->rc) {
+        snprintf(detail, sizeof(detail), "%s(rc=%d)", attempt->reason, attempt->rc);
+    } else if (result == BLE_CTRL_REJECTED) {
+        snprintf(detail, sizeof(detail), "%s(code=0x%02X)", attempt->reason, reject_code);
+    } else {
+        snprintf(detail, sizeof(detail), "%s", attempt->reason);
+    }
+    if (result == BLE_CTRL_OK) {
+        ESP_LOGI(TAG, "%s cached=%d retry=%u preconn=%d ms=%lld", detail, attempt->cached, retry,
+                 preconn, (long long)elapsed);
+        event_log_add("ctrl", 'I', "%s preconn=%d ms=%lld", detail, preconn, (long long)elapsed);
+    } else {
+        ESP_LOGW(TAG, "%s cached=%d retry=%u preconn=%d ms=%lld", detail, attempt->cached, retry,
+                 preconn, (long long)elapsed);
+        event_log_add_critical("ctrl", 'W', "%s cached=%d retry=%u preconn=%d ms=%lld", detail,
+                               attempt->cached, retry, preconn, (long long)elapsed);
+    }
+}
+
+static bool open_key(byd_legacy_key_t *key, attempt_t *attempt)
+{
+    if (byd_legacy_open_key(key) != ESP_OK) return false;
+    bool valid = key->ka[0] == 0x5a && key->ka[1] == 0xa5 && key->ka[18] == 0xf5 && key->ka[19] == 0xfa;
+    if (!valid) {
+        attempt->reason = "ble_seed_invalid";
+        byd_legacy_close_key();
+    }
+    return valid;
+}
+
+static bool link_available(void)
+{
+    if (cleanup_pending && xSemaphoreTake(closed, 0) == pdTRUE) cleanup_pending = false;
+    return !cleanup_pending;
+}
+
+static void hold_session(void)
+{
+    session.idle_deadline = step_deadline(session.hard_deadline, IDLE_MS);
+    set_stage("ready");
+}
+
+static void expire_session(int64_t deadline)
+{
+    if (!session.ready) return;
+    bool requested = cancelled(request.epoch);
+    bool disconnected = !atomic_load(&car_connected);
+    if (!requested && !disconnected && now_ms() < session.idle_deadline) return;
+
+    const char *why = requested ? "requested" : now_ms() >= session.hard_deadline ? "limit" : "idle";
+    if (disconnected && !requested) {
+        if (session.cached) byd_legacy_mark_gatt_suspect();
+        event_log_add_critical("ble", 'W', "preconn link lost");
+    } else {
+        event_log_add("ble", 'I', "preconn disconnected (%s)", why);
+    }
+    close_attempt(deadline);
+    set_stage("idle");
+}
+
+// link_mutex gives the background handshake and the foreground control one owner.
+// The control task waits for a handshake already in progress on that same mutex.
+static int64_t service_preconnect(void)
+{
+    unsigned epoch = atomic_load(&disconnect_epoch);
+    expire_session(now_ms() + CLOSE_MAX_MS);
+    if (session.ready) return session.idle_deadline;
+    uint32_t pause_generation;
+    uint32_t presence = ble_monitor_preconnect_session(&pause_generation);
+    if (!presence || presence == attempted_presence || presence == atomic_load(&suppressed_presence) ||
+            cancelled(epoch)) return 0;
+
+    byd_legacy_config_status_t config;
+    byd_legacy_get_config(&config);
+    if (!config.ready || !config.preconnect || config.mode == BYD_CLOUD_ONLY) return 0;
+    int64_t start = now_ms();
+    if (start < preconnect_after_ms) return preconnect_after_ms;
+    if (!link_available()) return start + CLOSE_MAX_MS;
+
+    request.epoch = epoch;
+    int64_t deadline = start + SESSION_MS;
+    byd_legacy_key_t key;
+    attempt_t attempt = {.reason = "ble_not_ready"};
+    event_log_add("ble", 'I', "preconn start");
+    byd_ble_result_t result = BLE_CTRL_FAIL_BEFORE_TX;
+    if (open_key(&key, &attempt)) {
+        request.peer.type = key.car_addr_type;
+        memcpy(request.peer.val, key.car_mac, sizeof(request.peer.val));
+        result = open_session(&key, deadline - CLOSE_RESERVE_MS, &attempt);
+        byd_legacy_close_key();
+    }
+    mbedtls_platform_zeroize(&key, sizeof(key));
+    // The host can reject scan start if Wi-Fi or OTA suspended it after eligibility was checked.
+    uint32_t last_pause_generation;
+    uint32_t eligible_presence = ble_monitor_preconnect_session(&last_pause_generation);
+    bool scan_deferred = result == BLE_CTRL_FAIL_BEFORE_TX &&
+                         (pause_generation != last_pause_generation ||
+                          (attempt.rc == BLE_HS_EBUSY && strcmp(attempt.reason, "ble_connect") == 0));
+    if (!scan_deferred && !cancelled(epoch)) attempted_presence = presence;
+    if (result == BLE_CTRL_OK && atomic_load(&car_connected) && !cancelled(epoch)) {
+        hold_session();
+        event_log_add("ble", 'I', "preconn ready ms=%lld", (long long)(now_ms() - start));
+        return session.idle_deadline;
+    }
+    close_attempt(deadline);
+    if (scan_deferred) {
+        set_stage("idle");
+        return eligible_presence ? now_ms() + CLOSE_MAX_MS : 0;
+    }
+    if (result == BLE_CTRL_AUTH_REJECTED) {
+        auth_rejected_ms = now_ms();
+        auth_rejected_presence = presence;
+        auth_rejected_epoch = epoch;
+    }
+    if (!cancelled(epoch)) {
+        preconnect_after_ms = now_ms() + PRECONNECT_COOLDOWN_MS;
+        event_log_add_critical("ble", 'W', "preconn failed %s(rc=%d) cached=%d",
+                               result == BLE_CTRL_OK ? "ble_link_unavailable" : attempt.reason,
+                               attempt.rc, attempt.cached);
+    }
+    set_stage("idle");
+    return 0;
+}
+
+static void preconnect_worker(void *arg)
+{
+    (void)arg;
+    TickType_t wait = portMAX_DELAY;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, wait);
+        xSemaphoreTake(link_mutex, portMAX_DELAY);
+        int64_t next = service_preconnect();
+        xSemaphoreGive(link_mutex);
+        int64_t remaining = next - now_ms();
+        wait = !next ? portMAX_DELAY : remaining > 0 ? pdMS_TO_TICKS(remaining) + 1 : 0;
+    }
+}
+
+bool byd_legacy_begin_settings(void)
+{
+    if (xSemaphoreTake(link_mutex, 0) == pdTRUE) return true;
+    byd_legacy_disconnect();
+    return xSemaphoreTake(link_mutex, pdMS_TO_TICKS(CLOSE_MAX_MS)) == pdTRUE;
+}
+
+void byd_legacy_end_settings(void)
+{
+    expire_session(now_ms() + CLOSE_MAX_MS);
+    xSemaphoreGive(link_mutex);
+    byd_legacy_preconnect_wake();
+}
+
+// The OTA task owns link_mutex until it calls byd_legacy_end_settings() or restarts.
+bool byd_legacy_pause_preconnect(void)
+{
+    if (!byd_legacy_begin_settings()) return false;
+    if (session.ready) {
+        byd_legacy_disconnect();
+        expire_session(now_ms() + CLOSE_MAX_MS);
+    }
+    if (link_available() && !atomic_load(&car_connected)) return true;
+    byd_legacy_end_settings();
+    return false;
+}
+
+byd_ble_result_t byd_legacy_execute(uint8_t cmd, const ble_auto_request_t *automatic, const char *action,
+                                    const char **reason, uint8_t *reject_code)
+{
+    int64_t start = now_ms();
+    int64_t deadline = start + SESSION_MS;
+    int64_t work_deadline = deadline - CLOSE_RESERVE_MS;
+    byd_ble_result_t result = BLE_CTRL_FAIL_BEFORE_TX;
+    unsigned epoch = atomic_load(&disconnect_epoch);
+    byd_legacy_key_t key;
+    attempt_t attempt = {.reason = "ble_not_ready"};
+    bool hit = false, logged = false;
+    unsigned retry = 0;
+    *reject_code = 0;
+    xSemaphoreTake(progress_mutex, portMAX_DELAY);
+    progress.busy = true;
+    progress.last_channel = "ble";
+    progress.last_error = "";
+    xSemaphoreGive(progress_mutex);
+
+    if (cmd != BYD_CMD_UNLOCK && cmd != BYD_CMD_LOCK) {
+        attempt.reason = "invalid_action";
+        goto finish;
+    }
+    bool waited = xSemaphoreTake(link_mutex, 0) != pdTRUE;
+    if (waited) {
+        int64_t remaining = deadline - now_ms();
+        if (remaining <= 0 || xSemaphoreTake(link_mutex, pdMS_TO_TICKS(remaining)) != pdTRUE) {
+            result = BLE_CTRL_CANCELLED;
+            attempt.reason = "ble_radio_busy";
+            goto finish;
+        }
+    }
+    expire_session(deadline);
+    if ((waited && auth_rejected_ms >= start) || (automatic && auth_rejected_epoch == epoch &&
+            auth_rejected_presence == automatic->presence_session && auth_rejected_ms >= 0)) {
+        result = BLE_CTRL_AUTH_REJECTED;
+        attempt.reason = "ble_auth_fail";
+        goto unlock;
+    }
+    if (cancelled(epoch)) {
+        result = BLE_CTRL_CANCELLED;
+        attempt.reason = "ble_cancelled";
+        goto unlock;
+    }
+    if (ble_monitor_pairing() || !link_available() || now_ms() >= work_deadline) {
+        attempt.reason = "ble_radio_busy";
+        goto unlock;
+    }
+    if (!open_key(&key, &attempt)) {
+        close_attempt(deadline);
+        goto unlock;
+    }
+    byd_legacy_config_status_t config;
+    byd_legacy_get_config(&config);
+    if (session.ready) {
+        attempt.cached = session.cached;
+        result = send_control(&key, cmd, automatic, action, work_deadline, &attempt, reject_code);
+        hit = result == BLE_CTRL_OK || result == BLE_CTRL_TX_NO_ACK || result == BLE_CTRL_REJECTED;
+        if (result != BLE_CTRL_FAIL_BEFORE_TX) goto complete;
+        bool clean = close_attempt(deadline);
+        if (!clean) goto complete;
+        log_attempt(&attempt, result, *reject_code, 0, true, now_ms() - start);
+    }
+
+    request.epoch = epoch;
+    request.peer.type = key.car_addr_type;
+    memcpy(request.peer.val, key.car_mac, sizeof(request.peer.val));
+    for (;;) {
+        attempt = (attempt_t){.reason = "ble_cancelled"};
+        if (cancelled(epoch) || (automatic && !ble_monitor_can_submit_auto(automatic, action, &attempt.reason))) {
+            result = BLE_CTRL_CANCELLED;
+            break;
+        }
+        result = open_session(&key, work_deadline, &attempt);
+        if (result == BLE_CTRL_OK) {
+            result = send_control(&key, cmd, automatic, action, work_deadline, &attempt, reject_code);
+        }
+        if (result != BLE_CTRL_FAIL_BEFORE_TX || !attempt.retryable || retry ||
+                work_deadline - now_ms() <= RETRY_MIN_MS) break;
+        if (!close_attempt(deadline) || !delay_with_budget(RETRY_DELAY_MS, work_deadline)) break;
+        log_attempt(&attempt, result, *reject_code, retry++, false, now_ms() - start);
+    }
+complete:
+    if (result == BLE_CTRL_FAIL_BEFORE_TX && cancelled(epoch)) {
+        result = BLE_CTRL_CANCELLED;
+        attempt.reason = "ble_cancelled";
+    }
+    if (result == BLE_CTRL_OK && config.preconnect && !cancelled(epoch) &&
+            atomic_load(&car_connected) && now_ms() < session.hard_deadline) {
+        uint32_t presence = atomic_load(&observed_presence);
+        if (presence) attempted_presence = presence;
+        hold_session();
+    } else {
+        close_attempt(deadline);
+    }
+    byd_legacy_close_key();
+unlock:
+    if (!session.ready) set_stage("idle");
+    log_attempt(&attempt, result, *reject_code, retry, hit, now_ms() - start);
+    logged = true;
+    xSemaphoreGive(link_mutex);
+    byd_legacy_preconnect_wake();
+finish:
+    if (!logged) log_attempt(&attempt, result, *reject_code, retry, hit, now_ms() - start);
+    *reason = attempt.reason;
+    mbedtls_platform_zeroize(&key, sizeof(key));
+    xSemaphoreTake(progress_mutex, portMAX_DELAY);
+    progress.busy = false;
+    progress.preconn_hit = hit;
+    progress.cached = attempt.cached;
+    progress.last_error = result == BLE_CTRL_OK ? "" : *reason;
+    progress.last_ms = now_ms() - start;
+    xSemaphoreGive(progress_mutex);
+    return result;
+}
+
+void byd_legacy_ble_init(void)
+{
+    events = xQueueCreate(16, sizeof(link_event_t));
+    closed = xSemaphoreCreateBinary();
+    written = xSemaphoreCreateBinary();
+    progress_mutex = xSemaphoreCreateMutex();
+    link_mutex = xSemaphoreCreateMutex();
+    configASSERT(events && closed && written && progress_mutex && link_mutex);
+    BaseType_t created = xTaskCreate(preconnect_worker, "byd_preconn", 4096, NULL, 4, &preconnect_task);
+    configASSERT(created == pdPASS);
+}
+
+void byd_legacy_ble_host_ready(void)
+{
+    phone_store_read = ble_hs_cfg.store_read_cb;
+    ble_hs_cfg.store_read_cb = read_bond;
+    ble_npl_event_init(&start_event, start_on_host, NULL);
+    ble_npl_event_init(&stop_event, stop_on_host, NULL);
+    ble_npl_event_init(&write_event, write_on_host, NULL);
+    ble_npl_callout_init(&close_watchdog, nimble_port_get_dflt_eventq(), close_timeout, NULL);
+}
+#endif

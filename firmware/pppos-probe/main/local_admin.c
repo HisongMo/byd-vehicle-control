@@ -1,0 +1,871 @@
+#include "sdkconfig.h"
+
+#if CONFIG_QCBY_VEHICLE_STATUS
+#include <inttypes.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "ble_monitor.h"
+#include "byd_legacy_table.h"
+#include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "event_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "local_admin.h"
+#include "local_http.h"
+#include "local_ota.h"
+#include "vehicle_operation.h"
+#include "lwip/inet.h"
+#include "local_wifi.h"
+#include "mbedtls/platform_util.h"
+#include "vehicle_status.h"
+
+#define REFRESH_REQUESTED BIT0
+#define WORK_WAKEUP BIT1
+
+extern const unsigned char admin_html_start[] asm("_binary_admin_html_start");
+
+static const char *const TAG = "local_admin";
+static SemaphoreHandle_t state_mutex;
+static QueueHandle_t token_updates;
+static EventGroupHandle_t events;
+static struct {
+    const char *network;
+    const char *result;
+    bool token_configured;
+    uint32_t token_revision;
+    int64_t reported_ms;
+    bool stale;
+    char readings[1024];
+    vehicle_command_t command;
+    const char *command_state;
+    const char *command_reason;
+    const char *command_channel;
+    int64_t control_started_us, control_elapsed_ms;
+    int command_rejection;
+    bool command_pending, command_preconn_hit;
+} state = {
+    .network = "waiting_token", .result = "idle",
+    .command = { .action = "", .source = "" },
+    .command_state = "idle", .command_reason = "", .command_channel = "", .command_rejection = -1,
+};
+
+bool local_admin_valid_token(const char *token, unsigned length)
+{
+    return length == ADMIN_TOKEN_LENGTH &&
+        strspn(token, "0123456789abcdefABCDEF") == ADMIN_TOKEN_LENGTH;
+}
+
+void local_admin_network(const char *network)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    state.network = network;
+    xSemaphoreGive(state_mutex);
+}
+
+void local_admin_result(const char *result)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    state.result = result;
+    xSemaphoreGive(state_mutex);
+}
+
+void local_admin_token_applied(bool configured)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    state.token_configured = configured;
+    ++state.token_revision;
+    state.reported_ms = 0;
+    state.readings[0] = '\0';
+    state.result = "idle";
+    xSemaphoreGive(state_mutex);
+}
+
+void local_admin_snapshot(const char *readings, int64_t reported_ms, bool stale)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    if (reported_ms >= state.reported_ms && strlen(readings) < sizeof(state.readings)) {
+        strlcpy(state.readings, readings, sizeof(state.readings));
+        state.reported_ms = reported_ms;
+        state.stale = stale;
+    }
+    xSemaphoreGive(state_mutex);
+}
+
+bool local_admin_take_token(char token[ADMIN_TOKEN_LENGTH + 1])
+{
+    return xQueueReceive(token_updates, token, 0) == pdTRUE;
+}
+
+bool local_admin_take_refresh(void)
+{
+    return (xEventGroupClearBits(events, REFRESH_REQUESTED) & REFRESH_REQUESTED) != 0;
+}
+
+void local_admin_wait_work(uint32_t timeout_ms)
+{
+    xEventGroupWaitBits(events, WORK_WAKEUP, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+}
+
+void local_admin_wake_work(void)
+{
+    xEventGroupSetBits(events, WORK_WAKEUP);
+}
+
+static void new_request_id(char id[37]);
+
+static const char *cloud_error_locked(void)
+{
+    if (!state.token_configured) return "token_missing";
+    if (strcmp(state.network, "online") != 0) return "device_offline";
+    if (strcmp(state.result, "auth_rejected") == 0) return "unauthorized";
+    return NULL;
+}
+
+const char *local_admin_cloud_error(uint32_t token_revision)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    const char *error = state.token_revision == token_revision ? cloud_error_locked() : "token_changed";
+    xSemaphoreGive(state_mutex);
+    return error;
+}
+
+static const char *queue_control_locked(const char *action, const char *source, const ble_auto_request_t *automatic,
+                                        const byd_legacy_config_status_t *legacy)
+{
+    bool ble_available = legacy->ready && legacy->mode != BYD_CLOUD_ONLY;
+    if (legacy->mode == BYD_BLE_ONLY) {
+        if (!ble_available) return "ble_not_ready";
+    } else if (!ble_available) {
+        const char *error = cloud_error_locked();
+        if (error) return error;
+    }
+
+    new_request_id(state.command.id);
+    state.command.action = action;
+    state.command.source = source;
+    state.command.automatic = automatic ? *automatic : (ble_auto_request_t){0};
+    state.command.token_revision = state.token_revision;
+    state.command_state = "queued";
+    state.command_reason = "";
+    state.command_channel = "";
+    state.command_rejection = -1;
+    state.command_pending = true;
+    state.command_preconn_hit = false;
+    state.control_started_us = esp_timer_get_time();
+    state.control_elapsed_ms = 0;
+    state.command.queue_deadline_us = automatic ? automatic->deadline_us : state.control_started_us + INT64_C(30000000);
+    return NULL;
+}
+
+static const char *queue_control(const char *action, const char *source, const ble_auto_request_t *automatic)
+{
+    vehicle_operation_t owner = vehicle_operation_try_acquire(VEHICLE_OP_CONTROL);
+    if (owner == VEHICLE_OP_OTA) return "ota_busy";
+    if (owner == VEHICLE_OP_CONTROL) return "control_busy";
+    if (owner != VEHICLE_OP_IDLE) return "maintenance_busy";
+
+    byd_legacy_config_status_t legacy;
+    byd_legacy_get_config(&legacy);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    const char *reason = queue_control_locked(action, source, automatic, &legacy);
+    xSemaphoreGive(state_mutex);
+    if (reason) vehicle_operation_release(VEHICLE_OP_CONTROL);
+    else vehicle_control_wake();
+    return reason;
+}
+
+bool local_admin_submit_auto_control(const char *action, const ble_auto_request_t *automatic, const char **reject_reason)
+{
+    action = vehicle_control_action(action);
+    if (!action) {
+        if (reject_reason) *reject_reason = "invalid_action";
+        return false;
+    }
+    const char *reason = queue_control(action, "auto", automatic);
+    if (reject_reason) *reject_reason = reason;
+    return reason == NULL;
+}
+
+bool local_admin_take_control(vehicle_command_t *command)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    bool queued = state.command_pending && strcmp(state.command_state, "queued") == 0;
+    if (queued) {
+        *command = state.command;
+        state.command_state = "routing";
+    }
+    xSemaphoreGive(state_mutex);
+    if (queued && command->source && strcmp(command->source, "auto") == 0) {
+        ble_monitor_on_control_update("routing", "", true);
+    }
+    return queued;
+}
+
+void local_admin_control_update(const char *result, const char *reason, bool pending)
+{
+    byd_legacy_progress_t progress;
+    if (!pending) byd_legacy_get_progress(&progress);
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    bool is_auto = state.command.source && strcmp(state.command.source, "auto") == 0;
+    state.command_state = result;
+    state.command_reason = reason;
+    state.command_pending = pending;
+    if (!pending) {
+        state.control_elapsed_ms = (esp_timer_get_time() - state.control_started_us) / 1000;
+        state.command_preconn_hit = strcmp(state.command_channel, "ble") == 0 && progress.preconn_hit;
+    }
+    xSemaphoreGive(state_mutex);
+    if (is_auto) ble_monitor_on_control_update(result, reason, pending);
+    if (!pending) vehicle_operation_release(VEHICLE_OP_CONTROL);
+}
+
+void local_admin_control_channel(const char *channel)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    state.command_channel = channel;
+    xSemaphoreGive(state_mutex);
+    byd_legacy_note_channel(channel);
+}
+
+void local_admin_control_rejected(uint8_t code)
+{
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    state.command_rejection = code;
+    xSemaphoreGive(state_mutex);
+}
+
+static esp_err_t page(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    local_http_headers(req);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_sendstr(req, (const char *)admin_html_start);
+}
+
+static esp_err_t status(httpd_req_t *req)
+{
+    access_t access = local_http_authorize(req, false);
+    if (access == ACCESS_DENIED) return ESP_FAIL;
+
+    local_wifi_status_t wifi;
+    local_wifi_status(&wifi);
+    ble_monitor_status_t ble;
+    ble_monitor_get_status(&ble);
+    byd_legacy_config_status_t legacy;
+    byd_legacy_progress_t progress;
+    byd_legacy_get_config(&legacy);
+    byd_legacy_get_progress(&progress);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *wifi_json = cJSON_CreateObject();
+    cJSON *control_json = cJSON_CreateObject();
+    cJSON *ble_json = cJSON_CreateObject();
+    cJSON *event_json = cJSON_CreateObject();
+    cJSON *legacy_json = cJSON_CreateObject();
+    cJSON *firmware = cJSON_CreateObject();
+    if (!root || !wifi_json || !control_json || !ble_json || !event_json || !legacy_json || !firmware) {
+        cJSON_Delete(root);
+        cJSON_Delete(wifi_json);
+        cJSON_Delete(control_json);
+        cJSON_Delete(ble_json);
+        cJSON_Delete(event_json);
+        cJSON_Delete(legacy_json);
+        cJSON_Delete(firmware);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
+    }
+
+    char lan_ip[16] = "";
+    if (wifi.station.ip.addr) {
+        snprintf(lan_ip, sizeof(lan_ip), IPSTR, IP2STR(&wifi.station.ip));
+    }
+    cJSON_AddStringToObject(wifi_json, "ssid", wifi.ssid);
+    cJSON_AddStringToObject(wifi_json, "connection", wifi.connection);
+    cJSON_AddNumberToObject(wifi_json, "reason", wifi.reason);
+    cJSON_AddBoolToObject(wifi_json, "saved", wifi.saved);
+    cJSON_AddBoolToObject(wifi_json, "enabled", wifi.radio_on);
+    cJSON_AddStringToObject(wifi_json, "ip", lan_ip);
+    if (access == ACCESS_HOTSPOT) cJSON_AddStringToObject(wifi_json, "lanCode", local_wifi_lan_code());
+
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *target = local_ota_target(running);
+    const esp_app_desc_t *app = esp_app_get_description();
+    char compiled_at[sizeof(app->date) + sizeof(app->time)];
+    snprintf(compiled_at, sizeof(compiled_at), "%s %s", app->date, app->time);
+    cJSON_AddStringToObject(firmware, "partition", running ? running->label : "");
+    cJSON_AddStringToObject(firmware, "nextPartition", target ? target->label : "");
+    cJSON_AddStringToObject(firmware, "version", app->version);
+    cJSON_AddStringToObject(firmware, "compiledAt", compiled_at);
+    cJSON_AddItemToObject(root, "firmware", firmware);
+
+    int64_t now_ms = (int64_t)time(NULL) * 1000;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    cJSON_AddStringToObject(root, "network", state.network);
+    cJSON_AddStringToObject(root, "result", state.result);
+    cJSON_AddBoolToObject(root, "tokenConfigured", state.token_configured);
+    cJSON_AddBoolToObject(firmware, "otaBusy", local_ota_busy());
+    cJSON_AddStringToObject(root, "access", access == ACCESS_HOTSPOT ? "hotspot" : "lan");
+    cJSON_AddItemToObject(root, "wifi", wifi_json);
+    cJSON_AddNumberToObject(root, "reportedAt", (double)state.reported_ms);
+    cJSON_AddBoolToObject(root, "stale", state.stale || now_ms - state.reported_ms > 40000);
+    if (state.readings[0]) {
+        cJSON_AddRawToObject(root, "readings", state.readings);
+    } else {
+        cJSON_AddNullToObject(root, "readings");
+    }
+    cJSON_AddStringToObject(control_json, "id", state.command.id);
+    cJSON_AddStringToObject(control_json, "action", state.command.action);
+    cJSON_AddStringToObject(control_json, "source", state.command.source ? state.command.source : "");
+    cJSON_AddStringToObject(control_json, "state", state.command_state);
+    cJSON_AddStringToObject(control_json, "reason", state.command_reason);
+    cJSON_AddStringToObject(control_json, "channel", state.command_channel);
+    cJSON_AddBoolToObject(control_json, "preconnHit", state.command_preconn_hit);
+    cJSON_AddNumberToObject(control_json, "lastMs", (double)(state.command_pending ?
+                            (esp_timer_get_time() - state.control_started_us) / 1000 : state.control_elapsed_ms));
+    if (state.command_rejection >= 0) cJSON_AddNumberToObject(control_json, "rejectCode", state.command_rejection);
+    cJSON_AddBoolToObject(control_json, "pending", state.command_pending);
+    xSemaphoreGive(state_mutex);
+    cJSON_AddItemToObject(root, "control", control_json);
+
+    cJSON_AddBoolToObject(ble_json, "ready", ble.ready);
+    cJSON_AddBoolToObject(ble_json, "scanning", ble.scanning);
+    cJSON_AddStringToObject(ble_json, "scanState", ble.scan_state ? ble.scan_state : "idle");
+    cJSON_AddNumberToObject(ble_json, "scanCount", (double)ble.scan_count);
+    cJSON_AddBoolToObject(ble_json, "pairing", ble.pairing);
+    cJSON_AddStringToObject(ble_json, "pairState", ble.pair_state ? ble.pair_state : "idle");
+    cJSON_AddNumberToObject(ble_json, "pairRemaining", (double)ble.pair_remaining_sec);
+    cJSON_AddStringToObject(ble_json, "keyName", ble.key_name);
+    cJSON_AddBoolToObject(ble_json, "hasIrk", ble.config.has_irk);
+    cJSON_AddBoolToObject(ble_json, "connected", ble.connected);
+    cJSON_AddStringToObject(ble_json, "signalSource", ble.signal_source ? ble.signal_source : "");
+    cJSON_AddStringToObject(ble_json, "resolvedRpa", ble.resolved_rpa);
+    cJSON_AddStringToObject(ble_json, "address", ble.config.address);
+    cJSON_AddStringToObject(ble_json, "name", ble.config.name);
+    if (ble.has_rssi) {
+        cJSON_AddNumberToObject(ble_json, "rssi", ble.rssi);
+        cJSON_AddNumberToObject(ble_json, "rssiAgeMs", (double)ble.rssi_age_ms);
+    } else {
+        cJSON_AddNullToObject(ble_json, "rssi");
+        cJSON_AddNullToObject(ble_json, "rssiAgeMs");
+    }
+    cJSON_AddStringToObject(ble_json, "detail", ble.detail ? ble.detail : "");
+    cJSON_AddNumberToObject(ble_json, "cooldown", (double)ble.cooldown_remaining);
+    cJSON_AddBoolToObject(ble_json, "autoUnlock", ble.config.auto_unlock);
+    cJSON_AddBoolToObject(ble_json, "autoLock", ble.config.auto_lock);
+    cJSON_AddBoolToObject(ble_json, "dryRun", ble.config.dry_run);
+    cJSON_AddNumberToObject(ble_json, "near", ble.config.near);
+    cJSON_AddNumberToObject(ble_json, "far", ble.config.far);
+    cJSON_AddNumberToObject(ble_json, "cooldownSeconds", ble.config.cooldown_seconds);
+    cJSON_AddNumberToObject(ble_json, "signalTimeoutSeconds", ble.config.signal_timeout_seconds);
+    cJSON_AddNumberToObject(ble_json, "nearSamples", ble.config.near_samples);
+    cJSON_AddBoolToObject(ble_json, "saved", ble.saved);
+    cJSON_AddBoolToObject(ble_json, "autoPending", ble.auto_pending);
+
+    cJSON_AddStringToObject(event_json, "action", ble.last_event.action ? ble.last_event.action : "");
+    cJSON_AddStringToObject(event_json, "mode", ble.last_event.mode ? ble.last_event.mode : "");
+    cJSON_AddNumberToObject(event_json, "rssi", ble.last_event.rssi);
+    cJSON_AddNumberToObject(event_json, "at", (double)ble.last_event.at_ms);
+    cJSON_AddNumberToObject(event_json, "ageMs", (double)ble.last_event.age_ms);
+    cJSON_AddStringToObject(event_json, "state", ble.last_event.state ? ble.last_event.state : "");
+    cJSON_AddStringToObject(event_json, "reason", ble.last_event.reason ? ble.last_event.reason : "");
+    cJSON_AddItemToObject(ble_json, "lastEvent", event_json);
+    cJSON_AddItemToObject(root, "ble", ble_json);
+
+    cJSON_AddStringToObject(legacy_json, "mode", byd_legacy_mode_name(legacy.mode));
+    cJSON_AddBoolToObject(legacy_json, "ready", legacy.ready);
+    cJSON_AddBoolToObject(legacy_json, "preconnect", legacy.preconnect);
+    cJSON_AddBoolToObject(legacy_json, "connected", progress.connected);
+    cJSON_AddBoolToObject(legacy_json, "authenticated", progress.authenticated);
+    cJSON_AddBoolToObject(legacy_json, "preconnHit", progress.preconn_hit);
+    cJSON_AddBoolToObject(legacy_json, "hasSeed", legacy.has_seed);
+    cJSON_AddNumberToObject(legacy_json, "seedSize", legacy.has_seed ? BYD_SEED_SIZE : 0);
+    cJSON_AddStringToObject(legacy_json, "carMac", legacy.car_mac);
+    cJSON_AddNumberToObject(legacy_json, "carAddrType", legacy.car_addr_type);
+    cJSON_AddBoolToObject(legacy_json, "hasUid", legacy.has_uid);
+    cJSON_AddBoolToObject(legacy_json, "hasPwd", legacy.has_pwd);
+    cJSON_AddBoolToObject(legacy_json, "busy", progress.busy);
+    cJSON_AddStringToObject(legacy_json, "stage", progress.stage);
+    cJSON_AddStringToObject(legacy_json, "lastChannel", progress.last_channel);
+    cJSON_AddStringToObject(legacy_json, "lastError", progress.last_error);
+    cJSON_AddNumberToObject(legacy_json, "lastMs", (double)progress.last_ms);
+    cJSON_AddItemToObject(root, "legacy", legacy_json);
+
+    return local_http_json(req, root);
+}
+
+static esp_err_t ble_devices(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    ble_nearby_device_t *devices = calloc(BLE_NEARBY_MAX, sizeof(*devices));
+    if (!devices) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
+
+    bool scanning = false;
+    const char *scan_state = "idle";
+    size_t count = ble_monitor_get_devices(devices, BLE_NEARBY_MAX, &scanning, &scan_state);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *list = cJSON_CreateArray();
+    if (!root || !list) {
+        free(devices);
+        cJSON_Delete(root);
+        cJSON_Delete(list);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
+    }
+    cJSON_AddBoolToObject(root, "scanning", scanning);
+    cJSON_AddStringToObject(root, "state", scan_state ? scan_state : "idle");
+    for (size_t i = 0; i < count; ++i) {
+        cJSON *item = cJSON_CreateObject();
+        if (!item) break;
+        cJSON_AddStringToObject(item, "address", devices[i].address);
+        cJSON_AddStringToObject(item, "name", devices[i].name);
+        cJSON_AddStringToObject(item, "addrType", devices[i].addr_type ? devices[i].addr_type : "public");
+        cJSON_AddNumberToObject(item, "rssi", devices[i].rssi);
+        cJSON_AddNumberToObject(item, "ageMs", (double)devices[i].age_ms);
+        cJSON_AddItemToArray(list, item);
+    }
+    free(devices);
+    cJSON_AddItemToObject(root, "devices", list);
+    return local_http_json(req, root);
+}
+
+static esp_err_t accepted(httpd_req_t *req)
+{
+    local_http_headers(req);
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t ble_scan(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[16];
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
+    }
+    if (err != ESP_OK) return ESP_FAIL;
+
+    if (len != strlen(body)) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
+    if (strcmp(body, "start") == 0) {
+        err = ble_monitor_scan_start();
+        if (err != ESP_OK) {
+            return local_http_error(req, "503 Service Unavailable",
+                                    err == ESP_ERR_NO_MEM ? "内存不足，请稍后重试扫描" : "Bluetooth stack not ready", false);
+        }
+        return accepted(req);
+    }
+    if (strcmp(body, "stop") == 0) {
+        ble_monitor_scan_stop();
+        return accepted(req);
+    }
+    return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
+}
+
+static esp_err_t ble_pair(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[16];
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
+    }
+    if (err != ESP_OK) return ESP_FAIL;
+
+    if (len != strlen(body)) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
+    if (strcmp(body, "start") == 0) {
+        if (!ble_monitor_pair_start()) {
+            local_http_headers(req);
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            return httpd_resp_sendstr(req, "Bluetooth stack not ready");
+        }
+        return accepted(req);
+    }
+    if (strcmp(body, "stop") == 0) {
+        ble_monitor_pair_stop();
+        return accepted(req);
+    }
+    return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
+}
+
+static esp_err_t send_log_entry(httpd_req_t *req, const event_log_entry_t *entry, int64_t now_ms, bool comma)
+{
+    cJSON *item = cJSON_CreateObject();
+    if (!item) return ESP_FAIL;
+    char level[] = {entry->level, '\0'};
+    bool built = cJSON_AddNumberToObject(item, "seq", entry->seq) &&
+                 cJSON_AddNumberToObject(item, "at", (double)entry->epoch_ms) &&
+                 cJSON_AddNumberToObject(item, "ageMs", entry->prev_boot ? -1 : (double)(now_ms - entry->mono_ms)) &&
+                 cJSON_AddBoolToObject(item, "prevBoot", entry->prev_boot) &&
+                 cJSON_AddStringToObject(item, "tag", entry->tag) &&
+                 cJSON_AddStringToObject(item, "level", level) &&
+                 cJSON_AddStringToObject(item, "msg", entry->msg);
+    char chunk[6 * (EVENT_LOG_TAG_MAX + EVENT_LOG_MSG_MAX) + 180];
+    chunk[0] = ',';
+    char *body = chunk + !comma;
+    built = built && cJSON_PrintPreallocated(item, chunk + 1, sizeof(chunk) - 1, false);
+    cJSON_Delete(item);
+    return built ? httpd_resp_sendstr_chunk(req, body) : ESP_FAIL;
+}
+
+static esp_err_t get_logs(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    uint32_t latest_seq;
+    size_t count = event_log_window(&latest_seq);
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    char prefix[96];
+    snprintf(prefix, sizeof(prefix), "{\"nowMonoMs\":%" PRId64 ",\"latestSeq\":%" PRIu32 ",\"entries\":[",
+             now_ms, latest_seq);
+    local_http_headers(req);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    if (httpd_resp_sendstr_chunk(req, prefix) != ESP_OK) return ESP_FAIL;
+    bool comma = false;
+    for (size_t i = 0; i < count; ++i) {
+        event_log_entry_t entry;
+        if (!event_log_read(latest_seq - i, &entry)) break;
+        if (send_log_entry(req, &entry, now_ms, comma) != ESP_OK) return ESP_FAIL;
+        comma = true;
+    }
+    if (httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t clear_logs(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    if (req->content_len != 0) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Unexpected request body");
+    }
+    event_log_clear();
+    return accepted(req);
+}
+
+static esp_err_t ble_bind(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[256];
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid bind payload");
+    }
+    if (err != ESP_OK) return ESP_FAIL;
+
+    cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
+    const cJSON *addr_item = cJSON_GetObjectItemCaseSensitive(root, "address");
+    const cJSON *name_item = cJSON_GetObjectItemCaseSensitive(root, "name");
+    const char *address = cJSON_IsString(addr_item) ? addr_item->valuestring : NULL;
+    const char *name = cJSON_IsString(name_item) ? name_item->valuestring : "";
+    err = address && (!name_item || cJSON_IsString(name_item)) ?
+          ble_monitor_bind(address, name) : ESP_ERR_INVALID_ARG;
+    cJSON_Delete(root);
+    if (err == ESP_ERR_INVALID_ARG) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid Bluetooth address");
+    if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", "蓝牙绑定保存失败", false);
+    return accepted(req);
+}
+
+static bool json_int(const cJSON *obj, const char *key, int *out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsNumber(item)) return false;
+    double value = item->valuedouble;
+    if (!isfinite(value) || floor(value) != value || value < -10000 || value > 10000) return false;
+    *out = (int)value;
+    return true;
+}
+
+static esp_err_t ble_config(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[256];
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid automation settings");
+    }
+    if (err != ESP_OK) return ESP_FAIL;
+
+    cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
+    const cJSON *auto_unlock = cJSON_GetObjectItemCaseSensitive(root, "autoUnlock");
+    const cJSON *auto_lock = cJSON_GetObjectItemCaseSensitive(root, "autoLock");
+    const cJSON *dry_run = cJSON_GetObjectItemCaseSensitive(root, "dryRun");
+    int near = 0, far = 0, cooldown = 0;
+    int sig_timeout = BLE_DEFAULT_SIGNAL_TIMEOUT_SEC;
+    int near_samples = BLE_DEFAULT_NEAR_SAMPLES;
+    const cJSON *timeout_item = cJSON_GetObjectItemCaseSensitive(root, "signalTimeout");
+    const cJSON *samples_item = cJSON_GetObjectItemCaseSensitive(root, "nearSamples");
+    bool timeout_ok = !timeout_item || json_int(root, "signalTimeout", &sig_timeout);
+    bool samples_ok = !samples_item || json_int(root, "nearSamples", &near_samples);
+    bool parsed = cJSON_IsBool(auto_unlock) && cJSON_IsBool(auto_lock) &&
+                  cJSON_IsBool(dry_run) && timeout_ok && samples_ok &&
+                  json_int(root, "near", &near) &&
+                  json_int(root, "far", &far) &&
+                  json_int(root, "cooldown", &cooldown);
+    const char *error_message = "Invalid automation settings";
+    err = parsed ? ble_monitor_update_config(
+        cJSON_IsTrue(auto_unlock), cJSON_IsTrue(auto_lock), cJSON_IsTrue(dry_run),
+        near, far, cooldown, sig_timeout, near_samples, &error_message) : ESP_ERR_INVALID_ARG;
+    cJSON_Delete(root);
+    if (err == ESP_ERR_INVALID_ARG) return local_http_reject(req, HTTPD_400_BAD_REQUEST, error_message);
+    if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", error_message, false);
+    return accepted(req);
+}
+
+static esp_err_t update_token(httpd_req_t *req)
+{
+    if (local_http_authorize(req, true) == ACCESS_DENIED) return ESP_FAIL;
+    if (req->content_len != 0 && req->content_len != ADMIN_TOKEN_LENGTH) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected a 64-character hex token");
+    }
+    char token[ADMIN_TOKEN_LENGTH + 1] = {0};
+    unsigned read = 0;
+    while (read < req->content_len) {
+        int count = httpd_req_recv(req, token + read, req->content_len - read);
+        if (count <= 0) {
+            memset(token, 0, sizeof(token));
+            return ESP_FAIL;
+        }
+        read += count;
+    }
+    if (read && !local_admin_valid_token(token, read)) {
+        memset(token, 0, sizeof(token));
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected a 64-character hex token");
+    }
+    xQueueOverwrite(token_updates, token);
+    memset(token, 0, sizeof(token));
+    xEventGroupSetBits(events, WORK_WAKEUP);
+    return accepted(req);
+}
+
+static esp_err_t refresh(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    if (req->content_len != 0) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Unexpected request body");
+    }
+    xEventGroupSetBits(events, REFRESH_REQUESTED | WORK_WAKEUP);
+    return accepted(req);
+}
+
+static void new_request_id(char id[37])
+{
+    unsigned char bytes[16];
+    esp_fill_random(bytes, sizeof(bytes));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    snprintf(id, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+}
+
+static esp_err_t submit_control(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[8];
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_SIZE) return ESP_FAIL;
+    const char *action = err == ESP_OK && len == strlen(body) ? vehicle_control_action(body) : NULL;
+    if (!action) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "不支持的控车动作");
+
+    const char *reason = queue_control(action, "manual", NULL);
+    if (reason) {
+        local_http_headers(req);
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        if (strcmp(reason, "ota_busy") == 0) return httpd_resp_sendstr(req, "固件升级中，请重启完成后再控车");
+        if (strcmp(reason, "maintenance_busy") == 0) return httpd_resp_sendstr(req, "设备正在维护，请稍后再控车");
+        if (strcmp(reason, "control_busy") == 0) return httpd_resp_sendstr(req, "正在处理另一条控车指令");
+        if (strcmp(reason, "ble_not_ready") == 0) return httpd_resp_sendstr(req, "老钥匙蓝牙未就绪，请检查种子表和凭据");
+        if (strcmp(reason, "token_missing") == 0) return httpd_resp_sendstr(req, "请先配置 4G 访问令牌");
+        if (strcmp(reason, "unauthorized") == 0) return httpd_resp_sendstr(req, "4G 令牌未通过鉴权");
+        return httpd_resp_sendstr(req, "4G 未上线，当前没有可用控车通道");
+    }
+    return accepted(req);
+}
+
+static bool begin_legacy_settings(void)
+{
+    if (vehicle_operation_try_acquire(VEHICLE_OP_LEGACY) != VEHICLE_OP_IDLE) return false;
+    if (byd_legacy_begin_settings()) return true;
+    vehicle_operation_release(VEHICLE_OP_LEGACY);
+    return false;
+}
+
+static void end_legacy_settings(void)
+{
+    byd_legacy_end_settings();
+    vehicle_operation_release(VEHICLE_OP_LEGACY);
+}
+
+static esp_err_t legacy_config(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[160] = {0};
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err == ESP_OK) {
+        if (!len || len != strlen(body)) err = ESP_ERR_INVALID_ARG;
+        else if (!begin_legacy_settings()) err = ESP_ERR_INVALID_STATE;
+        else {
+            err = byd_legacy_update_config(body);
+            end_legacy_settings();
+        }
+    }
+    mbedtls_platform_zeroize(body, sizeof(body));
+    return local_legacy_response(req, err, NULL);
+}
+
+static esp_err_t legacy_clear(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[24];
+    size_t len;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err != ESP_OK) return local_legacy_response(req, err, NULL);
+    bool all = strcmp(body, "target=all") == 0;
+    bool seed = all || strcmp(body, "target=seed") == 0;
+    bool creds = all || strcmp(body, "target=creds") == 0;
+    if (len != strlen(body) || !(seed || creds)) err = ESP_ERR_INVALID_ARG;
+    else if (!begin_legacy_settings()) err = ESP_ERR_INVALID_STATE;
+    else {
+        err = byd_legacy_clear(seed, creds);
+        end_legacy_settings();
+    }
+    return local_legacy_response(req, err, NULL);
+}
+
+static esp_err_t legacy_disconnect(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    if (req->content_len != 0) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Unexpected request body");
+    if (!begin_legacy_settings()) return local_legacy_response(req, ESP_ERR_INVALID_STATE, NULL);
+    byd_legacy_disconnect();
+    end_legacy_settings();
+    byd_legacy_progress_t progress;
+    byd_legacy_get_progress(&progress);
+    esp_err_t err = progress.connected ? ESP_ERR_TIMEOUT : ESP_OK;
+    return local_legacy_response(req, err, NULL);
+}
+
+static esp_err_t update_wifi(httpd_req_t *req)
+{
+    if (local_http_authorize(req, true) == ACCESS_DENIED) return ESP_FAIL;
+    char body[400] = {0};
+    local_wifi_settings_t settings = {0};
+    size_t read = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &read);
+    if (err != ESP_OK) {
+        mbedtls_platform_zeroize(body, sizeof(body));
+        if (err == ESP_ERR_INVALID_SIZE) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi settings");
+        return ESP_FAIL;
+    }
+    if (read) {
+        cJSON *root = cJSON_ParseWithLengthOpts(body, read + 1, NULL, true);
+        const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "ssid"));
+        char *key = (char *)cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "password"));
+        bool valid = ssid && key && strlen(ssid) < sizeof(settings.ssid) && strlen(key) < sizeof(settings.password);
+        if (valid) {
+            strlcpy(settings.ssid, ssid, sizeof(settings.ssid));
+            strlcpy(settings.password, key, sizeof(settings.password));
+            valid = local_wifi_valid(&settings);
+        }
+        if (key) memset(key, 0, strlen(key));
+        cJSON_Delete(root);
+        memset(body, 0, sizeof(body));
+        if (!valid) {
+            memset(&settings, 0, sizeof(settings));
+            return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi settings");
+        }
+    }
+    local_wifi_apply(&settings);
+    memset(&settings, 0, sizeof(settings));
+    return accepted(req);
+}
+
+static esp_err_t update_wifi_radio(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[16];
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected on or off");
+    }
+    if (err != ESP_OK) return ESP_FAIL;
+    bool next;
+    if (len != strlen(body)) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected on or off");
+    if (strcmp(body, "on") == 0) next = true;
+    else if (strcmp(body, "off") == 0) next = false;
+    else return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected on or off");
+
+    esp_err_t resp = accepted(req);
+    if (!next) vTaskDelay(pdMS_TO_TICKS(120));
+    local_wifi_set_radio(next, "管理页");
+    return resp;
+}
+
+void local_admin_start(void)
+{
+    state_mutex = xSemaphoreCreateMutex();
+    token_updates = xQueueCreate(1, ADMIN_TOKEN_LENGTH + 1);
+    events = xEventGroupCreate();
+    configASSERT(state_mutex && token_updates && events);
+
+    local_wifi_start();
+    byd_legacy_store_init();
+    byd_legacy_ble_init();
+    ble_monitor_start();
+    local_http_init();
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 6144;
+    config.open_fn = local_http_accept;
+    config.max_open_sockets = 4;
+    config.max_uri_handlers = 24;
+    config.lru_purge_enable = true;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
+    httpd_handle_t server;
+    ESP_ERROR_CHECK(httpd_start(&server, &config));
+    static const httpd_uri_t routes[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = page },
+        { .uri = "/api/status", .method = HTTP_GET, .handler = status },
+        { .uri = "/api/token", .method = HTTP_POST, .handler = update_token },
+        { .uri = "/api/refresh", .method = HTTP_POST, .handler = refresh },
+        { .uri = "/api/control", .method = HTTP_POST, .handler = submit_control },
+        { .uri = "/api/legacy/config", .method = HTTP_POST, .handler = legacy_config },
+        { .uri = "/api/legacy/disconnect", .method = HTTP_POST, .handler = legacy_disconnect },
+        { .uri = "/api/legacy/seed", .method = HTTP_POST, .handler = local_ota_seed },
+        { .uri = "/api/legacy/clear", .method = HTTP_POST, .handler = legacy_clear },
+        { .uri = "/api/wifi", .method = HTTP_POST, .handler = update_wifi },
+        { .uri = "/api/wifi/radio", .method = HTTP_POST, .handler = update_wifi_radio },
+        { .uri = "/api/ble/devices", .method = HTTP_GET, .handler = ble_devices },
+        { .uri = "/api/ble/scan", .method = HTTP_POST, .handler = ble_scan },
+        { .uri = "/api/ble/pair", .method = HTTP_POST, .handler = ble_pair },
+        { .uri = "/api/ble/bind", .method = HTTP_POST, .handler = ble_bind },
+        { .uri = "/api/ble/config", .method = HTTP_POST, .handler = ble_config },
+        { .uri = "/api/system/ota", .method = HTTP_POST, .handler = local_ota_upload },
+        { .uri = "/api/logs", .method = HTTP_GET, .handler = get_logs },
+        { .uri = "/api/logs/clear", .method = HTTP_POST, .handler = clear_logs },
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
+        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &routes[i]));
+    }
+    ESP_LOGI(TAG, "ADMIN_READY url=http://" ADMIN_IP);
+}
+#endif

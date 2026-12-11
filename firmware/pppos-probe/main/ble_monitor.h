@@ -1,0 +1,76 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ble_proximity.h"
+#include "esp_err.h"
+
+#define BLE_NEARBY_MAX 32
+#define BLE_KEY_NAME_MAX 24
+
+typedef struct {
+    char address[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+    const char *addr_type;
+    int rssi;
+    int64_t age_ms;
+} ble_nearby_device_t;
+
+typedef struct {
+    const char *action;
+    const char *mode;
+    int rssi;
+    int64_t at_ms;
+    int64_t age_ms;
+    const char *state;
+    const char *reason;
+} ble_last_event_t;
+
+typedef struct {
+    bool ready;
+    bool scanning;
+    const char *scan_state;
+    size_t scan_count;
+    bool pairing;
+    const char *pair_state;
+    int64_t pair_remaining_sec;
+    char key_name[BLE_KEY_NAME_MAX];
+    bool connected;
+    const char *signal_source;
+    char resolved_rpa[BLE_ADDR_STR_LEN + 1];
+    ble_automation_config_t config;
+    bool saved;
+    bool has_rssi;
+    int rssi;
+    int64_t rssi_age_ms;
+    const char *detail;
+    int64_t cooldown_remaining;
+    bool auto_pending;
+    ble_last_event_t last_event;
+} ble_monitor_status_t;
+
+void ble_monitor_start(void);
+void ble_monitor_get_status(ble_monitor_status_t *out);
+size_t ble_monitor_get_devices(ble_nearby_device_t *out, size_t max_count,
+                               bool *scanning, const char **scan_state);
+esp_err_t ble_monitor_scan_start(void);
+void ble_monitor_scan_stop(void);
+bool ble_monitor_pair_start(void);
+void ble_monitor_pair_stop(void);
+esp_err_t ble_monitor_bind(const char *address, const char *name);
+esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
+                               int near, int far, int cooldown_seconds,
+                               int signal_timeout_seconds, int near_samples,
+                               const char **error_message);
+bool ble_monitor_can_submit_auto(const ble_auto_request_t *automatic, const char *action, const char **reason);
+void ble_monitor_on_control_update(const char *state, const char *reason, bool pending);
+void ble_monitor_set_wifi_state(bool enabled, bool joining);
+bool ble_monitor_set_ota_scan_paused(bool paused);
+uint32_t ble_monitor_preconnect_session(uint32_t *pause_generation);
+bool ble_monitor_pairing(void);
+// These scan operations run on the NimBLE host task.
+bool ble_monitor_car_scan(bool search);
+int ble_monitor_pause_scan(uint8_t *own_addr_type);
+void ble_monitor_release_scan(void);

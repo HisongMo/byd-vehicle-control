@@ -1,0 +1,1684 @@
+#include "sdkconfig.h"
+
+#if CONFIG_QCBY_VEHICLE_STATUS
+#include "ble_monitor.h"
+#include "byd_legacy_ble.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "event_log.h"
+#include "host/ble_gap.h"
+#include "host/ble_hs.h"
+#include "host/ble_store.h"
+#include "host/util/util.h"
+#include "local_admin.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+
+#define BLE_DISCOVERY_DURATION_MS INT64_C(15000)
+#define BLE_DISCOVERY_RESULTS_MS INT64_C(60000)
+#define BLE_AUTO_COMMAND_US INT64_C(15000000)
+#define BLE_PAIRING_DURATION_MS INT64_C(120000)
+#define BLE_NVS_MAGIC UINT32_C(0x51424C31)
+#define BLE_NVS_VERSION_1 UINT16_C(1)
+#define BLE_NVS_VERSION_2 UINT16_C(2)
+#define BLE_NVS_VERSION_3 UINT16_C(3)
+#define BLE_NVS_VERSION_4 UINT16_C(4)
+#define BLE_VALID_EPOCH_SEC INT64_C(1700000000)
+
+#define BLE_UUID_LINK_LOSS_SVC 0x1803
+#define BLE_UUID_ALERT_LEVEL_CHR 0x2A06
+
+void ble_store_config_init(void);
+
+typedef enum {
+    SCAN_MODE_OFF = 0,
+    SCAN_MODE_MONITOR_BALANCED = 1,
+    SCAN_MODE_MONITOR_HIGH = 2,
+    SCAN_MODE_DISCOVERY = 3,
+} scan_mode_t;
+
+typedef enum {
+    ADV_MODE_OFF = 0,
+    ADV_MODE_RECONNECT = 1,
+    ADV_MODE_PAIRING = 2,
+} adv_mode_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;
+    int16_t near;
+    int16_t far;
+    uint16_t cooldown_seconds;
+    char address[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+} ble_nvs_record_v1_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;
+    int16_t near;
+    int16_t far;
+    uint16_t cooldown_seconds;
+    char address[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+    uint8_t irk[BLE_IRK_LEN];
+} ble_nvs_record_v2_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;
+    int16_t near;
+    int16_t far;
+    uint16_t cooldown_seconds;
+    uint16_t signal_timeout_seconds;
+    char address[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+    uint8_t irk[BLE_IRK_LEN];
+} ble_nvs_record_v3_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;
+    int16_t near;
+    int16_t far;
+    uint16_t cooldown_seconds;
+    uint16_t signal_timeout_seconds;
+    uint8_t near_samples;
+    uint8_t reserved[3];
+    char address[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+    uint8_t irk[BLE_IRK_LEN];
+} ble_nvs_record_v4_t;
+
+typedef struct {
+    char address[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+    const char *addr_type;
+    int rssi;
+    int64_t seen_ms;
+} nearby_entry_t;
+
+static const char *const TAG = "ble_monitor";
+
+static SemaphoreHandle_t ble_mutex;
+static TaskHandle_t monitor_task;
+static struct ble_npl_event refresh_scan_event, poll_phone_event;
+static nvs_handle_t ble_nvs;
+static bool have_nvs;
+static uint8_t gatt_alert_level;
+
+static struct {
+    bool synced;
+    uint8_t own_addr_type;
+    int64_t radio_paused_ms;
+    bool scan_paused, car_scan;
+    char key_name[BLE_KEY_NAME_MAX];
+
+    scan_mode_t active_scan_mode;
+    adv_mode_t active_adv_mode;
+    bool wifi_active, wifi_joining;
+    bool discovery_params_changed;
+    bool ota_scan_paused;
+    uint32_t preconnect_pause_generation;
+    TaskHandle_t ota_scan_waiter;
+    bool discovery_active;
+    int64_t discovery_deadline_ms;
+    const char *scan_state;
+
+    bool pairing_active;
+    int64_t pairing_deadline_ms;
+    const char *pair_state;
+
+    bool connected;
+    bool conn_authenticated;
+    uint16_t phone_conn_handle;
+    int64_t conn_started_ms;
+    bool clear_bonds_requested;
+    bool disconnect_requested;
+
+    ble_automation_config_t config;
+    bool config_saved;
+    uint32_t config_session;
+    uint32_t presence_session;
+
+    ble_proximity_logic_t logic;
+    ble_scan_recovery_t recovery;
+    bool has_rssi;
+    int bound_rssi;
+    int64_t bound_seen_ms;
+    int64_t bound_sample_ms;
+    const char *signal_source;
+    char resolved_rpa[BLE_ADDR_STR_LEN + 1];
+    bool rssi_log_have;
+    int rssi_log_value;
+    int64_t rssi_log_ms;
+    const char *rssi_log_source;
+
+    ble_crossing_t pending_trigger;
+    int pending_trigger_rssi;
+    ble_auto_request_t pending_trigger_request;
+
+    bool auto_pending;
+    ble_crossing_t auto_event;
+    ble_auto_request_t auto_request;
+
+    ble_last_event_t last_event;
+    int64_t last_event_mono_ms;
+
+    nearby_entry_t *nearby;
+    int64_t nearby_expires_ms;
+    size_t nearby_count;
+} state = {
+    .scan_state = "idle",
+    .pair_state = "idle",
+    .wifi_active = true,
+    .phone_conn_handle = BLE_HS_CONN_HANDLE_NONE,
+    .signal_source = "",
+    .last_event = { .action = "", .mode = "", .state = "", .reason = "" },
+};
+
+static int64_t now_mono_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+static bool scan_suspended_locked(void)
+{
+    return state.scan_paused || state.wifi_joining || state.ota_scan_paused;
+}
+
+static int64_t now_epoch_ms(void)
+{
+    time_t now = time(NULL);
+    return now >= BLE_VALID_EPOCH_SEC ? (int64_t)now * 1000 : 0;
+}
+
+static void notify_worker(void)
+{
+    if (monitor_task) {
+        xTaskNotifyGive(monitor_task);
+    }
+}
+
+static void format_ble_addr(const uint8_t val[6], char out[BLE_ADDR_STR_LEN + 1])
+{
+    snprintf(out, BLE_ADDR_STR_LEN + 1, "%02X:%02X:%02X:%02X:%02X:%02X",
+             val[5], val[4], val[3], val[2], val[1], val[0]);
+}
+
+static int64_t signal_timeout_ms_locked(void)
+{
+    int sec = state.config.signal_timeout_seconds;
+    if (sec < 12 || sec > 300) sec = BLE_DEFAULT_SIGNAL_TIMEOUT_SEC;
+    return (int64_t)sec * 1000;
+}
+
+static void release_nearby_locked(void)
+{
+    free(state.nearby);
+    state.nearby = NULL;
+    state.nearby_count = 0;
+    state.discovery_active = false;
+    state.scan_state = "idle";
+}
+
+static bool save_config_nvs_locked(void)
+{
+    if (!have_nvs) {
+        state.config_saved = false;
+        return false;
+    }
+    ble_nvs_record_v4_t rec = {0};
+    rec.magic = BLE_NVS_MAGIC;
+    rec.version = BLE_NVS_VERSION_4;
+    rec.flags = (state.config.auto_unlock ? 1u : 0u) |
+                (state.config.auto_lock ? 2u : 0u) |
+                (state.config.dry_run ? 4u : 0u) |
+                (state.config.has_irk ? 8u : 0u);
+    rec.near = (int16_t)state.config.near;
+    rec.far = (int16_t)state.config.far;
+    rec.cooldown_seconds = (uint16_t)state.config.cooldown_seconds;
+    rec.signal_timeout_seconds = (uint16_t)state.config.signal_timeout_seconds;
+    rec.near_samples = (uint8_t)state.config.near_samples;
+    strlcpy(rec.address, state.config.address, sizeof(rec.address));
+    strlcpy(rec.name, state.config.name, sizeof(rec.name));
+    if (state.config.has_irk) {
+        memcpy(rec.irk, state.config.irk, BLE_IRK_LEN);
+    }
+
+    esp_err_t err = nvs_set_blob(ble_nvs, "config", &rec, sizeof(rec));
+    memset(&rec, 0, sizeof(rec));
+    if (err == ESP_OK) err = nvs_commit(ble_nvs);
+    state.config_saved = (err == ESP_OK);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BLE config kept in RAM: %s", esp_err_to_name(err));
+    }
+    return state.config_saved;
+}
+
+static void load_config_nvs(void)
+{
+    ble_automation_config_defaults(&state.config);
+    state.config_saved = false;
+    if (!have_nvs) return;
+
+    union {
+        ble_nvs_record_v1_t v1;
+        ble_nvs_record_v2_t v2;
+        ble_nvs_record_v3_t v3;
+        ble_nvs_record_v4_t v4;
+    } raw = {0};
+    size_t size = sizeof(raw);
+    if (nvs_get_blob(ble_nvs, "config", &raw, &size) != ESP_OK || raw.v1.magic != BLE_NVS_MAGIC) {
+        return;
+    }
+    bool is_v1 = (raw.v1.version == BLE_NVS_VERSION_1 && size == sizeof(ble_nvs_record_v1_t));
+    bool is_v2 = (raw.v1.version == BLE_NVS_VERSION_2 && size == sizeof(ble_nvs_record_v2_t));
+    bool is_v3 = (raw.v1.version == BLE_NVS_VERSION_3 && size == sizeof(ble_nvs_record_v3_t));
+    bool is_v4 = (raw.v1.version == BLE_NVS_VERSION_4 && size == sizeof(ble_nvs_record_v4_t));
+    if (!is_v1 && !is_v2 && !is_v3 && !is_v4) {
+        return;
+    }
+    const char *addr = is_v4 ? raw.v4.address : (is_v3 ? raw.v3.address : raw.v2.address);
+    const char *name = is_v4 ? raw.v4.name : (is_v3 ? raw.v3.name : raw.v2.name);
+    uint16_t flags = raw.v1.flags;
+    int near = raw.v1.near;
+    int far = raw.v1.far;
+    int cooldown = raw.v1.cooldown_seconds;
+    int sig_timeout = is_v4 ? raw.v4.signal_timeout_seconds
+                    : (is_v3 ? raw.v3.signal_timeout_seconds : BLE_DEFAULT_SIGNAL_TIMEOUT_SEC);
+    int near_samples = is_v4 ? raw.v4.near_samples : BLE_DEFAULT_NEAR_SAMPLES;
+    bool has_irk = (is_v2 || is_v3 || is_v4) && ((flags & 8u) != 0);
+    const uint8_t *irk = is_v4 ? raw.v4.irk : (is_v3 ? raw.v3.irk : (is_v2 ? raw.v2.irk : NULL));
+
+    char addr_copy[BLE_ADDR_STR_LEN + 1];
+    char name_copy[BLE_NAME_MAX_LEN + 1];
+    strlcpy(addr_copy, addr, sizeof(addr_copy));
+    strlcpy(name_copy, name, sizeof(name_copy));
+
+    if (!ble_config_bind_paired(&state.config, addr_copy, name_copy,
+                                has_irk ? irk : NULL, has_irk)) {
+        ble_automation_config_defaults(&state.config);
+        memset(&raw, 0, sizeof(raw));
+        return;
+    }
+    bool auto_unlock = (flags & 1u) != 0;
+    bool auto_lock = (flags & 2u) != 0;
+    bool dry_run = (flags & 4u) != 0;
+    if (!ble_config_update(&state.config, auto_unlock, auto_lock, dry_run,
+                           near, far, cooldown, sig_timeout, near_samples)) {
+        state.config.auto_unlock = false;
+        state.config.auto_lock = false;
+        state.config.dry_run = dry_run;
+        state.config.near = BLE_DEFAULT_NEAR;
+        state.config.far = BLE_DEFAULT_FAR;
+        state.config.cooldown_seconds = BLE_DEFAULT_COOLDOWN_SEC;
+        state.config.signal_timeout_seconds = BLE_DEFAULT_SIGNAL_TIMEOUT_SEC;
+        state.config.near_samples = BLE_DEFAULT_NEAR_SAMPLES;
+    }
+    memset(&raw, 0, sizeof(raw));
+    state.config_saved = true;
+    if (state.config.address[0]) {
+        ESP_LOGI(TAG, "BLE_CONFIG_LOADED addr=%s irk=%d autoUnlock=%d autoLock=%d dryRun=%d near=%d far=%d cooldown=%d timeout=%d nearSamples=%d",
+                 state.config.address, state.config.has_irk, state.config.auto_unlock,
+                 state.config.auto_lock, state.config.dry_run, state.config.near,
+                 state.config.far, state.config.cooldown_seconds,
+                 state.config.signal_timeout_seconds, state.config.near_samples);
+        event_log_add("ble", 'I', "加载绑定 %s (IRK=%s, 近%d/远%d, 确认%d包, 失联%ds, %s)",
+                      state.config.address, state.config.has_irk ? "有" : "无",
+                      state.config.near, state.config.far, state.config.near_samples,
+                      state.config.signal_timeout_seconds,
+                      state.config.dry_run ? "演练" : "实控");
+    }
+}
+
+static void reset_session_locked(bool keep_rssi)
+{
+    if (++state.config_session == 0) ++state.config_session;
+    ble_proximity_init(&state.logic, state.config.near, state.config.far,
+                       state.config.cooldown_seconds,
+                       state.config.auto_unlock, state.config.auto_lock,
+                       state.config.near_samples);
+    state.pending_trigger = BLE_CROSSING_NONE;
+    if (!keep_rssi) {
+        if (state.has_rssi) byd_legacy_phone_lost();
+        state.has_rssi = false;
+        state.bound_rssi = 0;
+        state.bound_seen_ms = 0;
+        state.bound_sample_ms = 0;
+        state.signal_source = "";
+        state.resolved_rpa[0] = '\0';
+        state.rssi_log_have = false;
+        state.rssi_log_source = NULL;
+        ble_scan_recovery_reset(&state.recovery);
+    }
+}
+
+static const char *source_label(const char *source)
+{
+    if (!source) return "蓝牙";
+    if (strcmp(source, "connected") == 0) return "已连接";
+    if (strcmp(source, "irk_rpa") == 0) return "IRK解析";
+    if (strcmp(source, "irk_hw") == 0) return "IRK硬件解析";
+    if (strcmp(source, "direct") == 0) return "固定MAC";
+    return source;
+}
+
+static bool observe_bound_rssi_locked(int rssi, const char *source, const char *rpa, int64_t now_ms)
+{
+    if (state.has_rssi && now_ms - state.bound_sample_ms >= signal_timeout_ms_locked()) {
+        ble_proximity_signal_lost(&state.logic);
+        if (state.has_rssi) byd_legacy_phone_lost();
+        state.has_rssi = false;
+        state.pending_trigger = BLE_CROSSING_NONE;
+    }
+    if (!state.has_rssi && ++state.presence_session == 0) ++state.presence_session;
+    ble_scan_recovery_seen(&state.recovery, now_ms);
+    state.has_rssi = true;
+    state.bound_rssi = rssi;
+    state.bound_seen_ms = now_ms;
+    state.bound_sample_ms = now_ms;
+    byd_legacy_phone_seen(state.presence_session);
+    state.signal_source = source;
+    if (rpa && rpa[0]) {
+        strlcpy(state.resolved_rpa, rpa, sizeof(state.resolved_rpa));
+    } else if (strcmp(source, "connected") == 0 || strcmp(source, "direct") == 0) {
+        state.resolved_rpa[0] = '\0';
+    }
+    bool first_or_switch = !state.rssi_log_have || state.rssi_log_source != source;
+    int delta = state.rssi_log_have ? (rssi - state.rssi_log_value) : 0;
+    if (delta < 0) delta = -delta;
+    if (first_or_switch || (delta >= 6 && now_ms - state.rssi_log_ms >= 3000)) {
+        state.rssi_log_have = true;
+        state.rssi_log_value = rssi;
+        state.rssi_log_ms = now_ms;
+        state.rssi_log_source = source;
+        if (rpa && rpa[0]) {
+            event_log_add("ble", 'I', "信号 %d dBm (%s %s)", rssi, source_label(source), rpa);
+        } else {
+            event_log_add("ble", 'I', "信号 %d dBm (%s)", rssi, source_label(source));
+        }
+    }
+    if (ble_automation_enabled(&state.config) && !state.auto_pending &&
+            state.pending_trigger == BLE_CROSSING_NONE) {
+        ble_crossing_t crossing = ble_proximity_observe(&state.logic, rssi, now_ms);
+        if (crossing != BLE_CROSSING_NONE) {
+            state.pending_trigger = crossing;
+            state.pending_trigger_rssi = rssi;
+            state.pending_trigger_request = (ble_auto_request_t){
+                .config_session = state.config_session,
+                .presence_session = state.presence_session,
+                .deadline_us = esp_timer_get_time() + BLE_AUTO_COMMAND_US,
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+static void record_nearby_locked(const char address[BLE_ADDR_STR_LEN + 1],
+                                 const char name[BLE_NAME_MAX_LEN + 1],
+                                 const char *addr_type, int rssi, int64_t now_ms)
+{
+    for (size_t i = 0; i < state.nearby_count; ++i) {
+        if (strcmp(state.nearby[i].address, address) == 0) {
+            state.nearby[i].rssi = rssi;
+            state.nearby[i].seen_ms = now_ms;
+            state.nearby[i].addr_type = addr_type;
+            if (name[0] != '\0') {
+                strlcpy(state.nearby[i].name, name, sizeof(state.nearby[i].name));
+            }
+            return;
+        }
+    }
+    if (state.nearby_count < BLE_NEARBY_MAX) {
+        nearby_entry_t *slot = &state.nearby[state.nearby_count++];
+        strlcpy(slot->address, address, sizeof(slot->address));
+        strlcpy(slot->name, name, sizeof(slot->name));
+        slot->addr_type = addr_type;
+        slot->rssi = rssi;
+        slot->seen_ms = now_ms;
+        return;
+    }
+    size_t victim = 0;
+    for (size_t i = 1; i < state.nearby_count; ++i) {
+        if (state.nearby[i].rssi < state.nearby[victim].rssi) {
+            victim = i;
+        }
+    }
+    if (rssi > state.nearby[victim].rssi || (name[0] != '\0' && state.nearby[victim].name[0] == '\0' &&
+                                             rssi >= state.nearby[victim].rssi - 6)) {
+        nearby_entry_t *slot = &state.nearby[victim];
+        strlcpy(slot->address, address, sizeof(slot->address));
+        strlcpy(slot->name, name, sizeof(slot->name));
+        slot->addr_type = addr_type;
+        slot->rssi = rssi;
+        slot->seen_ms = now_ms;
+    }
+}
+
+static int gatt_link_loss_access(uint16_t conn_handle, uint16_t attr_handle,
+                                 struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)attr_handle;
+    (void)arg;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool phone = conn_handle == state.phone_conn_handle;
+    xSemaphoreGive(ble_mutex);
+    if (!phone) return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        return os_mbuf_append(ctxt->om, &gatt_alert_level, sizeof(gatt_alert_level)) == 0
+               ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint16_t copied = 0;
+        if (ble_hs_mbuf_to_flat(ctxt->om, &gatt_alert_level, sizeof(gatt_alert_level), &copied) != 0 ||
+                copied != 1) {
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
+        return 0;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static const struct ble_gatt_svc_def gatt_services[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(BLE_UUID_LINK_LOSS_SVC),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = BLE_UUID16_DECLARE(BLE_UUID_ALERT_LEVEL_CHR),
+                .access_cb = gatt_link_loss_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                         BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+            },
+            { 0 },
+        },
+    },
+    { 0 },
+};
+
+static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    switch (event->type) {
+    case BLE_GAP_EVENT_DISC: {
+        int rssi = event->disc.rssi;
+        if (rssi == 127 || rssi > 20 || rssi < -127) {
+            byd_legacy_ble_advertisement(&event->disc);
+            return 0;
+        }
+        char address[BLE_ADDR_STR_LEN + 1];
+        format_ble_addr(event->disc.addr.val, address);
+        const char *addr_kind = ble_classify_address(event->disc.addr.type, event->disc.addr.val);
+
+        char name[BLE_NAME_MAX_LEN + 1] = "";
+        struct ble_hs_adv_fields fields;
+        if (ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data) == 0 &&
+                fields.name != NULL && fields.name_len > 0) {
+            char raw[BLE_NAME_MAX_LEN + 1];
+            size_t copy = fields.name_len < BLE_NAME_MAX_LEN ? fields.name_len : BLE_NAME_MAX_LEN;
+            memcpy(raw, fields.name, copy);
+            raw[copy] = '\0';
+            ble_sanitize_name(raw, name, false);
+        }
+
+        int64_t now_ms = now_mono_ms();
+        bool wake = false;
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        bool direct_match = state.config.address[0] != '\0' && strcmp(address, state.config.address) == 0;
+        bool irk_match = state.config.has_irk &&
+                         event->disc.addr.type == BLE_ADDR_RANDOM &&
+                         ble_rpa_matches_irk(event->disc.addr.val, state.config.irk);
+        if (state.discovery_active) {
+            const char *display_name = name;
+            if (irk_match && name[0] == '\0' && state.config.name[0] != '\0') {
+                display_name = state.config.name;
+            }
+            record_nearby_locked(address, display_name, irk_match ? "resolved" : addr_kind, rssi, now_ms);
+        }
+        // NimBLE marks controller-resolved addresses with the identity address types.
+        bool resolved_identity = direct_match && (event->disc.addr.type == BLE_ADDR_PUBLIC_ID ||
+                                                   event->disc.addr.type == BLE_ADDR_RANDOM_ID);
+        bool trusted = state.config.has_irk ? (irk_match || resolved_identity) : direct_match;
+        if (trusted && !(state.connected && state.conn_authenticated)) {
+            const char *src = irk_match ? "irk_rpa" : resolved_identity ? "irk_hw" : "direct";
+            wake = observe_bound_rssi_locked(rssi, src, irk_match ? address : NULL, now_ms);
+        }
+        xSemaphoreGive(ble_mutex);
+        if (wake) notify_worker();
+        byd_legacy_ble_advertisement(&event->disc);
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        state.active_scan_mode = SCAN_MODE_OFF;
+        xSemaphoreGive(ble_mutex);
+        notify_worker();
+        return 0;
+
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        state.active_adv_mode = ADV_MODE_OFF;
+        xSemaphoreGive(ble_mutex);
+        notify_worker();
+        return 0;
+
+    case BLE_GAP_EVENT_CONNECT: {
+        if (event->connect.status != 0) {
+            xSemaphoreTake(ble_mutex, portMAX_DELAY);
+            state.active_adv_mode = ADV_MODE_OFF;
+            xSemaphoreGive(ble_mutex);
+            notify_worker();
+            return 0;
+        }
+        uint16_t handle = event->connect.conn_handle;
+        bool allowed = false;
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        state.active_adv_mode = ADV_MODE_OFF;
+        allowed = !state.connected && (state.pairing_active || state.config.has_irk);
+        if (allowed) {
+            state.connected = true;
+            state.conn_authenticated = false;
+            state.phone_conn_handle = handle;
+            state.conn_started_ms = now_mono_ms();
+        }
+        xSemaphoreGive(ble_mutex);
+        if (!allowed) {
+            ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        int rc = ble_gap_security_initiate(handle);
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "ble_gap_security_initiate rc=%d", rc);
+        }
+        notify_worker();
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+        uint16_t handle = event->enc_change.conn_handle;
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        bool is_phone = handle == state.phone_conn_handle;
+        xSemaphoreGive(ble_mutex);
+        if (!is_phone) return 0;
+        if (event->enc_change.status != 0) {
+            ESP_LOGW(TAG, "BLE_ENC_FAILED status=%d", event->enc_change.status);
+            ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(handle, &desc) != 0 || !desc.sec_state.encrypted || !desc.sec_state.bonded) {
+            ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        char id_addr[BLE_ADDR_STR_LEN + 1];
+        format_ble_addr(desc.peer_id_addr.val, id_addr);
+
+        struct ble_store_key_sec key = {0};
+        struct ble_store_value_sec sec = {0};
+        key.peer_addr = desc.peer_id_addr;
+        bool has_irk = (ble_store_read_peer_sec(&key, &sec) == 0 && sec.irk_present);
+
+        bool terminate = false;
+        bool just_paired = false;
+        bool pair_save_failed = false;
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        if (handle != state.phone_conn_handle) {
+            xSemaphoreGive(ble_mutex);
+            memset(&sec, 0, sizeof(sec));
+            return 0;
+        } else if (state.pairing_active) {
+            static const char default_phone[] = "\xe5\xb7\xb2\xe9\x85\x8d\xe5\xaf\xb9\xe6\x89\x8b\xe6\x9c\xba";
+            bool same = strcmp(state.config.address, id_addr) == 0;
+            const char *label = (same && state.config.name[0]) ? state.config.name : default_phone;
+            ble_automation_config_t previous = state.config;
+            ble_config_bind_paired(&state.config, id_addr, label,
+                                   has_irk ? sec.irk : NULL, has_irk);
+            if (!same) {
+                state.last_event = (ble_last_event_t){ .action = "", .mode = "", .state = "", .reason = "" };
+                state.last_event_mono_ms = 0;
+            }
+            reset_session_locked(false);
+            just_paired = save_config_nvs_locked();
+            state.pairing_active = false;
+            state.pair_state = just_paired ? "paired" : "save_failed";
+            state.conn_authenticated = just_paired;
+            if (!just_paired) {
+                state.config = previous;
+                state.config.auto_unlock = false;
+                state.config.auto_lock = false;
+                reset_session_locked(false);
+                terminate = true;
+                pair_save_failed = true;
+            }
+            memset(&previous, 0, sizeof(previous));
+            release_nearby_locked();
+        } else if (state.config.address[0] != '\0' && strcmp(state.config.address, id_addr) == 0) {
+            state.conn_authenticated = true;
+            if (has_irk && (!state.config.has_irk || memcmp(state.config.irk, sec.irk, BLE_IRK_LEN) != 0)) {
+                memcpy(state.config.irk, sec.irk, BLE_IRK_LEN);
+                state.config.has_irk = true;
+                reset_session_locked(false);
+                save_config_nvs_locked();
+            }
+        } else {
+            terminate = true;
+        }
+        xSemaphoreGive(ble_mutex);
+        memset(&sec, 0, sizeof(sec));
+
+        if (terminate) {
+            if (pair_save_failed) {
+                event_log_add("ble", 'W', "手机配对设置保存失败，实控已在本次运行停用");
+            } else {
+                ESP_LOGW(TAG, "BLE_REJECTED_UNBOUND_PEER addr=%s", id_addr);
+                event_log_add("ble", 'W', "拒绝未绑定设备连接 (%s)", id_addr);
+            }
+            ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        } else if (just_paired) {
+            ESP_LOGI(TAG, "BLE_PAIRED addr=%s irk=%d", id_addr, has_irk ? 1 : 0);
+            event_log_add("ble", 'I', "手机配对成功 %s (IRK=%s)", id_addr, has_irk ? "已保存" : "无");
+            byd_legacy_preconnect_wake();
+        } else {
+            ESP_LOGI(TAG, "BLE_BONDED_CONNECTED addr=%s", id_addr);
+            event_log_add("ble", 'I', "已配对手机已连接 (%s)", id_addr);
+        }
+        notify_worker();
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        bool phone = event->repeat_pairing.conn_handle == state.phone_conn_handle;
+        xSemaphoreGive(ble_mutex);
+        if (!phone) return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        char id_addr[BLE_ADDR_STR_LEN + 1];
+        format_ble_addr(desc.peer_id_addr.val, id_addr);
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        bool allow = state.pairing_active || (state.config.address[0] != '\0' &&
+                                             strcmp(state.config.address, id_addr) == 0);
+        xSemaphoreGive(ble_mutex);
+        if (!allow) return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        ble_store_util_delete_peer(&desc.peer_id_addr);
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        if (event->disconnect.conn.conn_handle != state.phone_conn_handle) {
+            xSemaphoreGive(ble_mutex);
+            return 0;
+        }
+        state.connected = false;
+        state.conn_authenticated = false;
+        state.phone_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        xSemaphoreGive(ble_mutex);
+        ESP_LOGI(TAG, "BLE_DISCONNECTED reason=%d", event->disconnect.reason);
+        event_log_add("ble", 'I', "手机蓝牙连接已断开 (reason=%d)", event->disconnect.reason);
+        notify_worker();
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+static void ble_on_reset(int reason)
+{
+    ESP_LOGW(TAG, "BLE_RESET reason=%d", reason);
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    state.synced = false;
+    state.active_scan_mode = SCAN_MODE_OFF;
+    state.active_adv_mode = ADV_MODE_OFF;
+    state.connected = false;
+    state.conn_authenticated = false;
+    state.phone_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    xSemaphoreGive(ble_mutex);
+    byd_legacy_ble_host_reset();
+}
+
+static void ble_on_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "BLE address setup failed rc=%d", rc);
+        return;
+    }
+    uint8_t own_addr_type = BLE_OWN_ADDR_PUBLIC;
+    rc = ble_hs_id_infer_auto(0, &own_addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "BLE address infer failed rc=%d", rc);
+        return;
+    }
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    state.own_addr_type = own_addr_type;
+    state.synced = true;
+    xSemaphoreGive(ble_mutex);
+    ESP_LOGI(TAG, "BLE_READY key=%s", state.key_name);
+    event_log_add("ble", 'I', "蓝牙就绪 (%s)", state.key_name);
+    byd_legacy_preconnect_wake();
+    notify_worker();
+}
+
+static void nimble_host_task(void *arg)
+{
+    (void)arg;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void apply_scan_mode(scan_mode_t desired, uint8_t own_addr_type)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool wifi_enabled = state.wifi_active;
+    bool suspended = scan_suspended_locked();
+    if (suspended) desired = SCAN_MODE_OFF;
+    xSemaphoreGive(ble_mutex);
+    if (ble_gap_disc_active()) {
+        int rc = ble_gap_disc_cancel();
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "ble_gap_disc_cancel rc=%d", rc);
+            return;
+        }
+    }
+    if (desired == SCAN_MODE_OFF) {
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        state.active_scan_mode = SCAN_MODE_OFF;
+        xSemaphoreGive(ble_mutex);
+        ESP_LOGI(TAG, "BLE_SCAN_POLICY %s", suspended ? "paused" : "off");
+        return;
+    }
+
+    struct ble_gap_disc_params params = {0};
+    params.filter_duplicates = 0;
+    params.filter_policy = BLE_HCI_SCAN_FILT_NO_WL;
+    params.limited = 0;
+    if (desired == SCAN_MODE_DISCOVERY) {
+        params.passive = 0;
+        params.itvl = 128;   // 80 ms
+        params.window = wifi_enabled ? 51 : 80;  // 40% or 62.5%
+    } else if (desired == SCAN_MODE_MONITOR_HIGH) {
+        // 95% passive scan duty cycle when Wi-Fi is off,
+        // maximizing first-packet capture of sparse smartphone RPA bursts at range.
+        params.passive = 1;
+        params.itvl = 160;   // 100 ms
+        params.window = 152; // 95 ms
+    } else {
+        // 40% passive scan duty cycle while Wi-Fi is enabled.
+        params.passive = 1;
+        params.itvl = 160;  // 100 ms
+        params.window = 64; // 40 ms
+    }
+
+    int rc = ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &params, ble_gap_event_cb, NULL);
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (rc == 0) {
+        state.active_scan_mode = desired;
+        ble_scan_recovery_started(&state.recovery, now_mono_ms());
+        ESP_LOGI(TAG, "BLE_SCAN_POLICY %s", wifi_enabled ? "wifi_40pct" :
+                 desired == SCAN_MODE_DISCOVERY ? "discovery_62pct" : "bt_95pct");
+    } else {
+        state.active_scan_mode = SCAN_MODE_OFF;
+        if (desired == SCAN_MODE_DISCOVERY) {
+            state.discovery_active = false;
+            state.scan_state = "failed";
+        }
+        ESP_LOGW(TAG, "ble_gap_disc mode=%d failed rc=%d", (int)desired, rc);
+    }
+    xSemaphoreGive(ble_mutex);
+}
+
+static void refresh_scan_on_host(struct ble_npl_event *event)
+{
+    (void)event;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool available = state.synced && !state.scan_paused;
+    uint8_t own_addr_type = state.own_addr_type;
+    scan_mode_t active = state.active_scan_mode;
+    scan_mode_t desired = SCAN_MODE_OFF;
+    if (state.discovery_active) desired = SCAN_MODE_DISCOVERY;
+    else if (state.config.address[0] || state.car_scan) {
+        desired = state.wifi_active ? SCAN_MODE_MONITOR_BALANCED : SCAN_MODE_MONITOR_HIGH;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (available && (desired != active || (desired != SCAN_MODE_OFF && !ble_gap_disc_active()))) {
+        apply_scan_mode(desired, own_addr_type);
+    }
+}
+
+bool ble_monitor_car_scan(bool search)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool available = state.synced && !state.pairing_active && !scan_suspended_locked();
+    state.car_scan = search && available;
+    xSemaphoreGive(ble_mutex);
+    refresh_scan_on_host(NULL);
+    return !search || (available && ble_gap_disc_active());
+}
+
+int ble_monitor_pause_scan(uint8_t *own_addr_type)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool available = state.synced && !state.pairing_active && !state.scan_paused;
+    if (available) {
+        state.scan_paused = true;
+        state.radio_paused_ms = now_mono_ms();
+        *own_addr_type = state.own_addr_type;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (!available) return BLE_HS_EBUSY;
+
+    int rc = ble_gap_disc_cancel();
+    if (rc && rc != BLE_HS_EALREADY) {
+        ble_monitor_release_scan();
+        return rc;
+    }
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    state.active_scan_mode = SCAN_MODE_OFF;
+    state.car_scan = false;
+    xSemaphoreGive(ble_mutex);
+    return 0;
+}
+
+void ble_monitor_release_scan(void)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (state.scan_paused) {
+        int64_t elapsed = now_mono_ms() - state.radio_paused_ms;
+        if (state.has_rssi) {
+            state.bound_seen_ms += elapsed;
+            state.recovery.seen_at_ms += elapsed;
+        }
+        if (state.logic.candidate != BLE_CROSSING_NONE) state.logic.since_ms += elapsed;
+        state.scan_paused = false;
+    }
+    xSemaphoreGive(ble_mutex);
+    refresh_scan_on_host(NULL);
+    notify_worker();
+}
+
+uint32_t ble_monitor_preconnect_session(uint32_t *pause_generation)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (pause_generation) *pause_generation = state.preconnect_pause_generation;
+    int64_t now_ms = now_mono_ms();
+    bool eligible = state.synced && !scan_suspended_locked() && !state.pairing_active &&
+                    ble_automation_enabled(&state.config) && state.has_rssi &&
+                    now_ms - state.bound_sample_ms < signal_timeout_ms_locked();
+    uint32_t session = eligible ? state.presence_session : 0;
+    xSemaphoreGive(ble_mutex);
+    return session;
+}
+
+bool ble_monitor_pairing(void)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool pairing = state.pairing_active;
+    xSemaphoreGive(ble_mutex);
+    return pairing;
+}
+
+static void apply_adv_mode(adv_mode_t desired, uint8_t own_addr_type)
+{
+    if (ble_gap_adv_active()) {
+        int rc = ble_gap_adv_stop();
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "ble_gap_adv_stop rc=%d", rc);
+        }
+    }
+    if (desired == ADV_MODE_OFF) {
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        state.active_adv_mode = ADV_MODE_OFF;
+        xSemaphoreGive(ble_mutex);
+        return;
+    }
+
+    struct ble_hs_adv_fields fields = {0};
+    ble_uuid16_t uuids[] = { BLE_UUID16_INIT(BLE_UUID_LINK_LOSS_SVC) };
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids16 = uuids;
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 1;
+    fields.name = (uint8_t *)state.key_name;
+    fields.name_len = strlen(state.key_name);
+    fields.name_is_complete = 1;
+
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "ble_gap_adv_set_fields rc=%d", rc);
+        return;
+    }
+
+    struct ble_gap_adv_params adv_params = {0};
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    if (desired == ADV_MODE_PAIRING) {
+        adv_params.itvl_min = 96;   // 60 ms
+        adv_params.itvl_max = 160;  // 100 ms
+    } else {
+        // Low-rate reconnect advertising minimizes radio contention with monitor scan.
+        adv_params.itvl_min = 800;  // 500 ms
+        adv_params.itvl_max = 1200; // 750 ms
+    }
+
+    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, NULL);
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (rc == 0) {
+        state.active_adv_mode = desired;
+    } else {
+        state.active_adv_mode = ADV_MODE_OFF;
+        if (desired == ADV_MODE_PAIRING && rc != BLE_HS_EBUSY && rc != BLE_HS_EALREADY &&
+                rc != BLE_HS_ENOMEM) {
+            state.pairing_active = false;
+            state.pair_state = "failed";
+        }
+        ESP_LOGW(TAG, "ble_gap_adv_start mode=%d rc=%d", (int)desired, rc);
+    }
+    xSemaphoreGive(ble_mutex);
+}
+
+static void handle_pending_trigger(void)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    ble_crossing_t event = state.pending_trigger;
+    int rssi = state.pending_trigger_rssi;
+    ble_auto_request_t automatic = state.pending_trigger_request;
+    bool dry_run = state.config.dry_run;
+    int near = state.config.near;
+    int far = state.config.far;
+    int cooldown = state.config.cooldown_seconds;
+    state.pending_trigger = BLE_CROSSING_NONE;
+    if (event != BLE_CROSSING_NONE && (automatic.config_session != state.config_session ||
+            automatic.presence_session != state.presence_session || !state.has_rssi)) {
+        event = BLE_CROSSING_NONE;
+    }
+    xSemaphoreGive(ble_mutex);
+
+    if (event == BLE_CROSSING_NONE) return;
+
+    const char *action = event == BLE_CROSSING_NEAR ? "unlock" : "lock";
+    int64_t mono_ms = now_mono_ms();
+    int64_t epoch_ms = now_epoch_ms();
+    ESP_LOGI(TAG, "BLE_PROXIMITY_TRIGGER action=%s mode=%s rssi=%d near=%d far=%d cooldown=%d",
+             action, dry_run ? "dry_run" : "live", rssi, near, far, cooldown);
+
+    if (dry_run) {
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        state.last_event.action = action;
+        state.last_event.mode = "dry_run";
+        state.last_event.rssi = rssi;
+        state.last_event.at_ms = epoch_ms;
+        state.last_event.state = "simulated";
+        state.last_event.reason = "dry_run_recorded";
+        state.last_event_mono_ms = mono_ms;
+        xSemaphoreGive(ble_mutex);
+        ESP_LOGI(TAG, "BLE_DRY_RUN_EVENT action=%s rssi=%d", action, rssi);
+        event_log_add_critical("auto", 'I', "演练拟触发 %s (rssi=%d dBm, 阈值 %d/%d)",
+                               event == BLE_CROSSING_NEAR ? "靠近解锁" : "远离锁车", rssi, near, far);
+        return;
+    }
+
+    const char *reject_reason = NULL;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool current = automatic.config_session == state.config_session &&
+                   automatic.presence_session == state.presence_session && state.has_rssi;
+    bool accepted = current && local_admin_submit_auto_control(action, &automatic, &reject_reason);
+    state.last_event.action = action;
+    state.last_event.mode = "live";
+    state.last_event.rssi = rssi;
+    state.last_event.at_ms = epoch_ms;
+    state.last_event_mono_ms = mono_ms;
+    if (accepted) {
+        state.auto_pending = true;
+        state.auto_event = event;
+        state.auto_request = automatic;
+        state.last_event.state = "queued";
+        state.last_event.reason = "";
+    } else {
+        if (current) {
+            ble_proximity_retry_before_command(&state.logic, event, now_mono_ms());
+        }
+        state.last_event.state = "retrying";
+        state.last_event.reason = reject_reason ? reject_reason : "control_busy";
+    }
+    xSemaphoreGive(ble_mutex);
+
+    if (accepted) {
+        ESP_LOGI(TAG, "BLE_AUTO_QUEUED action=%s rssi=%d", action, rssi);
+        event_log_add_critical("auto", 'I', "触发实控 %s (rssi=%d dBm, 已入队)",
+                               event == BLE_CROSSING_NEAR ? "靠近解锁" : "远离锁车", rssi);
+    } else {
+        ESP_LOGI(TAG, "BLE_AUTO_DEFERRED action=%s reason=%s", action,
+                 reject_reason ? reject_reason : "control_busy");
+        event_log_add_critical("auto", 'W', "触发 %s 暂缓 5s 重试 (rssi=%d, %s)",
+                               event == BLE_CROSSING_NEAR ? "解锁" : "锁车", rssi,
+                               reject_reason ? reject_reason : "control_busy");
+    }
+}
+
+// Run phone GAP operations on the host so a disconnected phone handle cannot
+// be reassigned to the car between taking the snapshot and using it.
+static void poll_phone_on_host(struct ble_npl_event *event)
+{
+    (void)event;
+    // Handle bond clearing / forced disconnect requests outside mutex
+    bool do_clear = false;
+    uint16_t term_handle = BLE_HS_CONN_HANDLE_NONE;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (!state.synced) {
+        xSemaphoreGive(ble_mutex);
+        return;
+    }
+    if (state.clear_bonds_requested || state.disconnect_requested) {
+        do_clear = state.clear_bonds_requested;
+        state.clear_bonds_requested = false;
+        state.disconnect_requested = false;
+        if (state.connected) term_handle = state.phone_conn_handle;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (term_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(term_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    if (do_clear) {
+        ble_store_util_delete_all(BLE_STORE_OBJ_TYPE_OUR_SEC, NULL);
+        ble_store_util_delete_all(BLE_STORE_OBJ_TYPE_PEER_SEC, NULL);
+    }
+    if (term_handle != BLE_HS_CONN_HANDLE_NONE) return;
+
+    // Poll connected phone RSSI every 500 ms when bonded link is active
+    uint16_t poll_handle = BLE_HS_CONN_HANDLE_NONE;
+    uint16_t stale_unauth_handle = BLE_HS_CONN_HANDLE_NONE;
+    int64_t now_ms = now_mono_ms();
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (state.connected) {
+        if (state.conn_authenticated) {
+            poll_handle = state.phone_conn_handle;
+        } else {
+            int64_t limit = state.pairing_active ? INT64_C(45000) : INT64_C(12000);
+            if (now_ms - state.conn_started_ms > limit) {
+                stale_unauth_handle = state.phone_conn_handle;
+            }
+        }
+    }
+    xSemaphoreGive(ble_mutex);
+
+    if (stale_unauth_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ESP_LOGW(TAG, "BLE_UNAUTH_CONN_TIMEOUT");
+        ble_gap_terminate(stale_unauth_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    if (poll_handle != BLE_HS_CONN_HANDLE_NONE) {
+        int8_t conn_rssi = 127;
+        if (ble_gap_conn_rssi(poll_handle, &conn_rssi) == 0 &&
+                conn_rssi != 127 && conn_rssi <= 20 && conn_rssi >= -127) {
+            bool wake = false;
+            xSemaphoreTake(ble_mutex, portMAX_DELAY);
+            if (state.connected && state.conn_authenticated && state.phone_conn_handle == poll_handle &&
+                    !scan_suspended_locked()) {
+                wake = observe_bound_rssi_locked((int)conn_rssi, "connected", NULL, now_mono_ms());
+            }
+            xSemaphoreGive(ble_mutex);
+            if (wake) notify_worker();
+        }
+    }
+}
+
+static void refresh_radio_scan_on_host(struct ble_npl_event *event)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool suspended = scan_suspended_locked();
+    bool available = state.synced && !state.scan_paused;
+    bool reconfigure_discovery = state.discovery_params_changed &&
+                                 state.active_scan_mode == SCAN_MODE_DISCOVERY;
+    state.discovery_params_changed = false;
+    uint8_t own_addr_type = state.own_addr_type;
+    xSemaphoreGive(ble_mutex);
+
+    if (available && (reconfigure_discovery || (suspended && ble_gap_disc_active()))) {
+        apply_scan_mode(SCAN_MODE_OFF, own_addr_type);
+    }
+    if (!suspended) refresh_scan_on_host(event);
+
+    if (!ble_gap_disc_active()) {
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        if (state.ota_scan_waiter) {
+            xTaskNotifyGive(state.ota_scan_waiter);
+            state.ota_scan_waiter = NULL;
+        }
+        xSemaphoreGive(ble_mutex);
+    }
+}
+
+static void ble_monitor_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        bool synced = state.synced;
+        xSemaphoreGive(ble_mutex);
+        if (synced) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &poll_phone_event);
+
+        handle_pending_trigger();
+
+        int64_t now_ms = now_mono_ms();
+        bool refresh_scan = false;
+        bool need_adv = false;
+        adv_mode_t desired_adv = ADV_MODE_OFF;
+        uint8_t own_addr_type = BLE_OWN_ADDR_PUBLIC;
+        bool log_scan_done = false;
+        size_t done_count = 0;
+        bool log_pair_timeout = false;
+        bool log_signal_lost = false;
+
+        int lost_timeout_sec = BLE_DEFAULT_SIGNAL_TIMEOUT_SEC;
+
+        bool adv_running = ble_gap_adv_active();
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        if (state.discovery_active && now_ms >= state.discovery_deadline_ms) {
+            state.discovery_active = false;
+            state.scan_state = "done";
+            log_scan_done = true;
+            done_count = state.nearby_count;
+        }
+        if (state.nearby && now_ms >= state.nearby_expires_ms) release_nearby_locked();
+        if (state.pairing_active && now_ms >= state.pairing_deadline_ms) {
+            state.pairing_active = false;
+            state.pair_state = "timeout";
+            log_pair_timeout = true;
+        }
+        if (!scan_suspended_locked() && state.config.address[0] != '\0' && state.has_rssi &&
+                ble_scan_recovery_missing(&state.recovery, now_ms, signal_timeout_ms_locked())) {
+            state.has_rssi = false;
+            state.pending_trigger = BLE_CROSSING_NONE;
+            state.signal_source = "";
+            state.resolved_rpa[0] = '\0';
+            state.rssi_log_have = false;
+            state.rssi_log_source = NULL;
+            ble_proximity_signal_lost(&state.logic);
+            byd_legacy_phone_lost();
+            lost_timeout_sec = state.config.signal_timeout_seconds;
+            log_signal_lost = true;
+        }
+        if (state.synced) {
+            refresh_scan = !state.scan_paused;
+            own_addr_type = state.own_addr_type;
+            if (state.connected) {
+                desired_adv = ADV_MODE_OFF;
+            } else if (state.pairing_active) {
+                desired_adv = ADV_MODE_PAIRING;
+            } else if (state.config.has_irk) {
+                desired_adv = ADV_MODE_RECONNECT;
+            } else {
+                desired_adv = ADV_MODE_OFF;
+            }
+            if (desired_adv != state.active_adv_mode || (desired_adv != ADV_MODE_OFF && !adv_running)) {
+                need_adv = true;
+            }
+        }
+        xSemaphoreGive(ble_mutex);
+
+        if (log_scan_done) {
+            ESP_LOGI(TAG, "BLE_SCAN_DONE count=%u", (unsigned)done_count);
+            event_log_add("ble", 'I', "附近扫描结束，发现 %u 个设备", (unsigned)done_count);
+        }
+        if (log_pair_timeout) {
+            ESP_LOGI(TAG, "BLE_PAIR_TIMEOUT");
+            event_log_add("ble", 'W', "手机配对窗口超时关闭");
+            byd_legacy_preconnect_wake();
+        }
+        if (log_signal_lost) {
+            ESP_LOGI(TAG, "BLE_SIGNAL_LOST timeout=%ds", lost_timeout_sec);
+            event_log_add("ble", 'W', "蓝牙信号丢失（%ds 未收到），已重置近远状态", lost_timeout_sec);
+        }
+        if (refresh_scan) {
+            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &refresh_scan_event);
+        }
+        if (need_adv) {
+            apply_adv_mode(desired_adv, own_addr_type);
+        }
+    }
+}
+
+void ble_monitor_start(void)
+{
+    ble_mutex = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(ble_mutex ? ESP_OK : ESP_ERR_NO_MEM);
+
+    uint8_t mac[6] = {0};
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_BT));
+    snprintf(state.key_name, sizeof(state.key_name), "QCBY-Key-%02X%02X%02X", mac[3], mac[4], mac[5]);
+
+    esp_err_t nvs_err = nvs_flash_init();
+    have_nvs = (nvs_err == ESP_OK) && (nvs_open("qcby_ble", NVS_READWRITE, &ble_nvs) == ESP_OK);
+    if (!have_nvs) {
+        ESP_LOGW(TAG, "BLE settings will be retained in RAM");
+    }
+
+    load_config_nvs();
+    reset_session_locked(false);
+
+    ESP_ERROR_CHECK(xTaskCreate(ble_monitor_worker, "ble_mon", 4096, NULL, 4, &monitor_task) == pdPASS
+                    ? ESP_OK : ESP_ERR_NO_MEM);
+
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    ble_hs_cfg.reset_cb = ble_on_reset;
+    ble_hs_cfg.sync_cb = ble_on_sync;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_mitm = 0;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    ESP_ERROR_CHECK(ble_gatts_count_cfg(gatt_services) == 0 ? ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(ble_gatts_add_svcs(gatt_services) == 0 ? ESP_OK : ESP_FAIL);
+    ble_svc_gap_device_name_set(state.key_name);
+    ble_svc_gap_device_appearance_set(0x0200); // Generic Keyring / Tag
+    ble_store_config_init();
+    ble_npl_event_init(&refresh_scan_event, refresh_radio_scan_on_host, NULL);
+    ble_npl_event_init(&poll_phone_event, poll_phone_on_host, NULL);
+    byd_legacy_ble_host_ready();
+
+    nimble_port_freertos_init(nimble_host_task);
+}
+
+void ble_monitor_get_status(ble_monitor_status_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    int64_t now_ms = now_mono_ms();
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    out->ready = state.synced;
+    out->scanning = state.discovery_active;
+    out->scan_state = state.scan_state;
+    out->scan_count = state.nearby_count;
+    out->pairing = state.pairing_active;
+    out->pair_state = state.pair_state;
+    if (state.pairing_active && state.pairing_deadline_ms > now_ms) {
+        out->pair_remaining_sec = (state.pairing_deadline_ms - now_ms + 999) / 1000;
+    }
+    strlcpy(out->key_name, state.key_name, sizeof(out->key_name));
+    out->connected = state.connected && state.conn_authenticated;
+    out->signal_source = state.signal_source ? state.signal_source : "";
+    strlcpy(out->resolved_rpa, state.resolved_rpa, sizeof(out->resolved_rpa));
+
+    out->config = state.config;
+    // Never copy raw IRK bytes out to status consumers.
+    memset(out->config.irk, 0, sizeof(out->config.irk));
+    out->saved = state.config_saved;
+    out->auto_pending = state.auto_pending;
+    out->last_event = state.last_event;
+    if (state.last_event_mono_ms > 0) {
+        out->last_event.age_ms = now_ms - state.last_event_mono_ms;
+    }
+
+    int64_t signal_now = state.scan_paused ? state.radio_paused_ms : now_ms;
+    bool fresh_rssi = state.has_rssi && !ble_scan_recovery_missing(&state.recovery, signal_now, signal_timeout_ms_locked());
+    out->has_rssi = fresh_rssi;
+    if (fresh_rssi) {
+        out->rssi = state.bound_rssi;
+        out->rssi_age_ms = signal_now - state.bound_seen_ms;
+    }
+
+    if (!state.synced) {
+        out->detail = "ble_unavailable";
+    } else if (state.config.address[0] == '\0') {
+        out->detail = "unbound";
+    } else if (!ble_automation_enabled(&state.config)) {
+        out->detail = fresh_rssi ? "monitoring_only" : "auto_disabled";
+    } else if (state.auto_pending) {
+        out->detail = "auto_busy";
+    } else if (!fresh_rssi) {
+        out->detail = "searching";
+    } else {
+        out->cooldown_remaining = ble_proximity_cooldown_seconds(&state.logic, now_ms);
+        out->detail = ble_proximity_signal_detail(&state.logic, state.bound_rssi, now_ms);
+    }
+    xSemaphoreGive(ble_mutex);
+}
+
+static int compare_nearby_desc(const void *a, const void *b)
+{
+    const ble_nearby_device_t *da = a;
+    const ble_nearby_device_t *db = b;
+    if (da->rssi != db->rssi) return db->rssi - da->rssi;
+    return strcmp(da->address, db->address);
+}
+
+size_t ble_monitor_get_devices(ble_nearby_device_t *out, size_t max_count,
+                               bool *scanning, const char **scan_state)
+{
+    int64_t now_ms = now_mono_ms();
+    size_t count = 0;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (scanning) *scanning = state.discovery_active;
+    if (scan_state) *scan_state = state.scan_state;
+    count = state.nearby_count < max_count ? state.nearby_count : max_count;
+    for (size_t i = 0; i < count; ++i) {
+        strlcpy(out[i].address, state.nearby[i].address, sizeof(out[i].address));
+        ble_sanitize_name(state.nearby[i].name, out[i].name, true);
+        out[i].addr_type = state.nearby[i].addr_type ? state.nearby[i].addr_type : "public";
+        out[i].rssi = state.nearby[i].rssi;
+        out[i].age_ms = now_ms - state.nearby[i].seen_ms;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (count > 1) {
+        qsort(out, count, sizeof(out[0]), compare_nearby_desc);
+    }
+    return count;
+}
+
+esp_err_t ble_monitor_scan_start(void)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (state.synced) {
+        if (!state.nearby) state.nearby = calloc(BLE_NEARBY_MAX, sizeof(*state.nearby));
+        err = state.nearby ? ESP_OK : ESP_ERR_NO_MEM;
+        if (err == ESP_OK) {
+            state.nearby_count = 0;
+            state.discovery_active = true;
+            state.discovery_deadline_ms = now_mono_ms() + BLE_DISCOVERY_DURATION_MS;
+            state.nearby_expires_ms = state.discovery_deadline_ms + BLE_DISCOVERY_RESULTS_MS;
+            state.scan_state = "scanning";
+        }
+    }
+    xSemaphoreGive(ble_mutex);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "BLE_SCAN_START");
+        notify_worker();
+    }
+    return err;
+}
+
+void ble_monitor_scan_stop(void)
+{
+    bool was_scanning = false;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (state.discovery_active) {
+        state.discovery_active = false;
+        state.scan_state = "done";
+        state.nearby_expires_ms = now_mono_ms() + BLE_DISCOVERY_RESULTS_MS;
+        was_scanning = true;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (was_scanning) {
+        ESP_LOGI(TAG, "BLE_SCAN_STOP");
+        notify_worker();
+    }
+}
+
+bool ble_monitor_pair_start(void)
+{
+    bool ok = false;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (state.synced) {
+        state.pairing_active = true;
+        byd_legacy_disconnect();
+        state.pairing_deadline_ms = now_mono_ms() + BLE_PAIRING_DURATION_MS;
+        state.pair_state = "pairing";
+        if (state.connected) state.disconnect_requested = true;
+        ok = true;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (ok) {
+        ESP_LOGI(TAG, "BLE_PAIR_START name=%s", state.key_name);
+        notify_worker();
+    }
+    return ok;
+}
+
+void ble_monitor_pair_stop(void)
+{
+    bool was_pairing = false;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (state.pairing_active) {
+        state.pairing_active = false;
+        state.pair_state = "idle";
+        was_pairing = true;
+    }
+    xSemaphoreGive(ble_mutex);
+    if (was_pairing) {
+        ESP_LOGI(TAG, "BLE_PAIR_STOP");
+        byd_legacy_preconnect_wake();
+        notify_worker();
+    }
+}
+
+esp_err_t ble_monitor_bind(const char *address, const char *name)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    char previous[BLE_ADDR_STR_LEN + 1];
+    strlcpy(previous, state.config.address, sizeof(previous));
+    char normalized[BLE_ADDR_STR_LEN + 1];
+    if (!ble_normalize_address(address, normalized)) {
+        xSemaphoreGive(ble_mutex);
+        return ESP_ERR_INVALID_ARG;
+    }
+    ble_automation_config_t previous_config = state.config;
+    bool same_device = strcmp(previous, normalized) == 0;
+    if (same_device && normalized[0] != '\0' && state.config.has_irk) {
+        // Renaming an already-paired phone preserves its IRK bond.
+        ble_sanitize_name(name, state.config.name, true);
+    } else {
+        ble_config_bind(&state.config, normalized, name);
+    }
+    bool saved = save_config_nvs_locked();
+    if (!saved) {
+        state.config = previous_config;
+        if (normalized[0] == '\0') {
+            state.config.auto_unlock = false;
+            state.config.auto_lock = false;
+        }
+        reset_session_locked(true);
+        memset(&previous_config, 0, sizeof(previous_config));
+        xSemaphoreGive(ble_mutex);
+        notify_worker();
+        return ESP_FAIL;
+    }
+    memset(&previous_config, 0, sizeof(previous_config));
+    if (!same_device || !state.config.has_irk) {
+        state.clear_bonds_requested = true;
+        state.conn_authenticated = false;
+        if (normalized[0] == '\0') {
+            state.pairing_active = false;
+            state.pair_state = "idle";
+        }
+    }
+    if (!same_device) {
+        state.last_event = (ble_last_event_t){ .action = "", .mode = "", .state = "", .reason = "" };
+        state.last_event_mono_ms = 0;
+    }
+    reset_session_locked(same_device && state.config.address[0] != '\0');
+    if (!same_device && state.config.address[0] != '\0') {
+        int64_t now_ms = now_mono_ms();
+        for (size_t i = 0; i < state.nearby_count; ++i) {
+            if (strcmp(state.nearby[i].address, state.config.address) == 0 &&
+                    now_ms - state.nearby[i].seen_ms < signal_timeout_ms_locked()) {
+                observe_bound_rssi_locked(state.nearby[i].rssi, "direct", NULL, state.nearby[i].seen_ms);
+                break;
+            }
+        }
+    }
+    release_nearby_locked();
+    char bound_addr[BLE_ADDR_STR_LEN + 1];
+    char bound_name[BLE_NAME_MAX_LEN + 1];
+    strlcpy(bound_addr, state.config.address, sizeof(bound_addr));
+    strlcpy(bound_name, state.config.name, sizeof(bound_name));
+    xSemaphoreGive(ble_mutex);
+
+    if (bound_addr[0]) {
+        ESP_LOGI(TAG, "BLE_BOUND addr=%s name=%s", bound_addr, bound_name);
+        event_log_add("ble", 'I', "绑定设备 %s (%s)", bound_addr, bound_name);
+    } else {
+        ESP_LOGI(TAG, "BLE_UNBOUND");
+        event_log_add("ble", 'I', "已解除蓝牙设备绑定");
+    }
+    notify_worker();
+    return ESP_OK;
+}
+
+esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
+                               int near, int far, int cooldown_seconds,
+                               int signal_timeout_seconds, int near_samples,
+                               const char **error_message)
+{
+    if (!ble_validate_thresholds(near, far, cooldown_seconds, signal_timeout_seconds, near_samples)) {
+        if (error_message) *error_message = "Invalid thresholds, cooldown, timeout or near samples";
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if ((auto_unlock || auto_lock) && state.config.address[0] == '\0') {
+        xSemaphoreGive(ble_mutex);
+        if (error_message) *error_message = "Bind a Bluetooth device first";
+        return ESP_ERR_INVALID_ARG;
+    }
+    ble_config_update(&state.config, auto_unlock, auto_lock, dry_run, near, far,
+                      cooldown_seconds, signal_timeout_seconds, near_samples);
+    bool saved = save_config_nvs_locked();
+    if (!saved) {
+        state.config.auto_unlock = false;
+        state.config.auto_lock = false;
+    }
+    reset_session_locked(true);
+    xSemaphoreGive(ble_mutex);
+    byd_legacy_preconnect_wake();
+
+    notify_worker();
+    if (!saved) {
+        if (error_message) *error_message = "蓝牙配置保存失败，实控已在本次运行停用，重启可能恢复上次配置";
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "BLE_CONFIG_UPDATED autoUnlock=%d autoLock=%d dryRun=%d near=%d far=%d cooldown=%d timeout=%d nearSamples=%d",
+             auto_unlock, auto_lock, dry_run, near, far, cooldown_seconds, signal_timeout_seconds, near_samples);
+    event_log_add("auto", 'I', "配置已保存: 解锁=%d 锁车=%d %s 近%d/远%d 确认%d包 冷却%ds 失联%ds",
+                  auto_unlock ? 1 : 0, auto_lock ? 1 : 0,
+                  dry_run ? "演练" : "实控", near, far, near_samples, cooldown_seconds, signal_timeout_seconds);
+    return ESP_OK;
+}
+
+bool ble_monitor_can_submit_auto(const ble_auto_request_t *automatic, const char *action, const char **reason)
+{
+    const char *why = "";
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    int64_t now_us = esp_timer_get_time();
+    if (now_us >= automatic->deadline_us) {
+        why = "queue_expired";
+    } else if (automatic->config_session != state.config_session || state.config.dry_run ||
+               (strcmp(action, "unlock") == 0 ? !state.config.auto_unlock : !state.config.auto_lock)) {
+        why = "config_changed";
+    } else if (!state.has_rssi || automatic->presence_session != state.presence_session ||
+               now_us / 1000 - state.bound_sample_ms >= signal_timeout_ms_locked()) {
+        why = "signal_changed";
+    } else if (strcmp(action, "unlock") == 0 ? state.bound_rssi < state.config.near :
+                                               state.bound_rssi > state.config.far) {
+        why = "signal_changed";
+    }
+    xSemaphoreGive(ble_mutex);
+    if (reason) *reason = why;
+    return !why[0];
+}
+
+void ble_monitor_on_control_update(const char *result, const char *reason, bool pending)
+{
+    int64_t now_ms = now_mono_ms();
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (state.auto_pending) {
+        state.last_event.state = result ? result : "";
+        state.last_event.reason = reason ? reason : "";
+        state.last_event_mono_ms = now_ms;
+        state.last_event.at_ms = now_epoch_ms();
+        if (!pending) {
+            bool retryable = result && strcmp(result, "not_sent") == 0 && reason &&
+                (strcmp(reason, "signal_changed") == 0 ||
+                 strcmp(reason, "vehicle_busy") == 0 ||
+                 strcmp(reason, "device_offline") == 0 ||
+                 strcmp(reason, "queue_expired") == 0 ||
+                 strcmp(reason, "unauthorized") == 0);
+            if (retryable && state.auto_event != BLE_CROSSING_NONE &&
+                    state.auto_request.config_session == state.config_session &&
+                    state.auto_request.presence_session == state.presence_session && state.has_rssi) {
+                ble_proximity_retry_before_command(&state.logic, state.auto_event, now_ms);
+            }
+            state.auto_pending = false;
+            state.auto_event = BLE_CROSSING_NONE;
+        }
+    }
+    xSemaphoreGive(ble_mutex);
+}
+
+void ble_monitor_set_wifi_state(bool enabled, bool joining)
+{
+    if (!ble_mutex) {
+        state.wifi_active = enabled;
+        state.wifi_joining = joining;
+        return;
+    }
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    bool changed = state.wifi_active != enabled || state.wifi_joining != joining;
+    if (state.wifi_active != enabled) state.discovery_params_changed = true;
+    if (joining && !state.wifi_joining) ++state.preconnect_pause_generation;
+    state.wifi_active = enabled;
+    state.wifi_joining = joining;
+    xSemaphoreGive(ble_mutex);
+    if (changed) {
+        notify_worker();
+        if (!joining) byd_legacy_preconnect_wake();
+    }
+}
+
+bool ble_monitor_set_ota_scan_paused(bool paused)
+{
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (paused && !state.ota_scan_paused) ++state.preconnect_pause_generation;
+    state.ota_scan_paused = paused;
+    state.ota_scan_waiter = paused ? xTaskGetCurrentTaskHandle() : NULL;
+    xSemaphoreGive(ble_mutex);
+    if (!paused) {
+        notify_worker();
+        byd_legacy_preconnect_wake();
+        ESP_LOGI(TAG, "BLE_OTA_SCAN_RESUMED");
+        return true;
+    }
+
+    // Wait for NimBLE to cancel discovery on its host task before reading the image.
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &refresh_scan_event);
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000))) {
+        ESP_LOGI(TAG, "BLE_OTA_SCAN_PAUSED");
+        return true;
+    }
+    return false;
+}
+#endif

@@ -1,0 +1,1457 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>车控助手 · 开发板管理</title>
+  <style>
+    :root{
+      color-scheme:light;
+      --bg:#f2f5f3;
+      --surface:#ffffff;
+      --subtle:#f6f9f7;
+      --ink:#132528;
+      --muted:#5c7073;
+      --line:#dfe7e2;
+      --accent:#14634d;
+      --accent-hover:#0f4f3d;
+      --pale:#e1f2eb;
+      --warn-bg:#fdf1dc;
+      --warn-ink:#875112;
+      --muted-bg:#e8efec;
+      --muted-ink:#49615b;
+      --danger:#b23a32;
+      --shadow:0 1px 2px rgba(17,37,35,.05),0 6px 18px rgba(17,37,35,.04);
+    }
+    *{box-sizing:border-box}
+    [hidden]{display:none!important}
+    body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+    .shell{width:min(100% - 24px,760px);margin:auto}
+
+    /* Compact Header */
+    header{background:linear-gradient(135deg,#132d2a 0%,#1a413a 100%);color:#fff;padding:18px 0 16px}
+    .hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    .brand{display:flex;flex-direction:column;gap:2px}
+    h1{margin:0;font-size:21px;font-weight:700;letter-spacing:-.02em}
+    .brand p{margin:0;font-size:12px;color:#b2cfc5}
+    .hdr-pills{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+    /* Segmented Tabs */
+    .tabs-wrap{position:sticky;top:0;z-index:10;background:rgba(242,245,243,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 0}
+    .tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;background:#e4ece8;padding:4px;border-radius:12px}
+    .tab{border:none;background:transparent;color:var(--muted-ink);font:inherit;font-size:14px;font-weight:600;padding:8px 6px;border-radius:9px;cursor:pointer;transition:background .15s,color .15s,box-shadow .15s}
+    .tab[aria-selected=true]{background:var(--surface);color:var(--accent);box-shadow:0 1px 3px rgba(17,37,35,.1)}
+    .tab:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+
+    main{padding:16px 0 36px}
+    .panel{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:14px;box-shadow:var(--shadow)}
+    .bar{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    h2{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em}
+    h3{margin:0;font-size:14px;font-weight:650;color:var(--muted)}
+    p{margin:0}
+    .label{color:var(--muted);font-size:13px;line-height:1.45}
+
+    /* Pills */
+    .pill{display:inline-flex;align-items:center;gap:5px;border-radius:999px;background:var(--pale);color:var(--accent);padding:4px 10px;font-size:12px;font-weight:650;white-space:nowrap}
+    .pill[data-tone=muted]{background:var(--muted-bg);color:var(--muted-ink)}
+    .pill[data-tone=warn]{background:var(--warn-bg);color:var(--warn-ink)}
+    header .pill{background:rgba(255,255,255,.16);color:#e6f6f0}
+    header .pill[data-tone=ok]{background:#1f7a5e;color:#fff}
+    header .pill[data-tone=warn]{background:#9f6218;color:#fff}
+
+    /* Overview & Metrics */
+    .status-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+    .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:0;padding:0}
+    .metric{min-width:0;background:var(--subtle);border:1px solid #edf2ef;border-radius:11px;padding:10px 11px}
+    .metric dt{font-size:12px;color:var(--muted);margin-bottom:3px}
+    .metric dd{margin:0;font-size:16px;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+
+    /* Action Buttons */
+    .actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
+    .door-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+    .legacy-storage{border-top:1px solid var(--line);margin-top:16px;padding-top:4px}
+    button{font:inherit;font-size:14px;font-weight:650;border:1px solid var(--accent);border-radius:10px;background:var(--accent);color:#fff;padding:9px 14px;cursor:pointer;transition:opacity .15s,background .15s}
+    button:hover:not(:disabled){background:var(--accent-hover)}
+    button.secondary{background:var(--surface);color:var(--accent)}
+    button.secondary:hover:not(:disabled){background:var(--subtle)}
+    button.danger{background:var(--surface);color:var(--danger);border-color:#e2b8b5}
+    button.danger:hover:not(:disabled){background:#fdf3f2}
+    button.sm{padding:6px 11px;font-size:13px;border-radius:8px}
+    button:disabled{opacity:.42;cursor:default}
+    input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #59ad92;outline-offset:2px}
+
+    /* Quick BLE Summary Strip on Overview */
+    .quick-strip{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--subtle);border:1px solid var(--line);border-radius:13px;padding:12px 14px;margin-bottom:14px}
+    .quick-info{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+    .quick-rssi{font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+
+    /* Forms & Custom Switches */
+    label.field-label{display:block;font-size:13px;font-weight:650;color:var(--ink);margin:12px 0 5px}
+    input,select{width:100%;font:inherit;font-size:14px;color:var(--ink);background:var(--surface);border:1px solid #b9c9c2;border-radius:9px;padding:9px 11px}
+    .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+    .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+    .switch-list{margin-top:10px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+    .switch-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 13px;margin:0;background:var(--surface);border-bottom:1px solid var(--line);cursor:pointer;font-size:14px;font-weight:600}
+    .switch-row:last-child{border-bottom:none}
+    .switch-desc{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:2px}
+    input[type=checkbox]{
+      appearance:none;-webkit-appearance:none;
+      width:44px;height:25px;min-width:44px;padding:0;margin:0;border:none;border-radius:999px;
+      background:#c8d5cf;position:relative;cursor:pointer;transition:background .18s;flex:none;
+    }
+    input[type=checkbox]::after{
+      content:"";position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;
+      background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .18s;
+    }
+    input[type=checkbox]:checked{background:var(--accent)}
+    input[type=checkbox]:checked::after{transform:translateX(19px)}
+
+    /* BLE Hero Card & List */
+    .ble-hero{background:linear-gradient(180deg,#f5faf7 0%,#eef5f2 100%);border:1px solid #d2e4dc;border-radius:14px;padding:15px;margin-top:12px}
+    .ble-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+    .ble-name{font-size:17px;font-weight:700}
+    .ble-rssi-row{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:10px}
+    .ble-rssi{font-size:30px;font-weight:750;color:var(--accent);font-variant-numeric:tabular-nums;line-height:1.15}
+    .ble-event{margin-top:10px;padding:9px 11px;border-radius:10px;background:rgba(255,255,255,.78);border:1px solid #d8e7e0;font-size:13px;color:var(--ink);white-space:pre-line}
+    .pair-banner{margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--pale);color:#114e3d;font-size:13px;line-height:1.5}
+    .ble-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+    .ble-row{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--subtle);border:1px solid var(--line);border-radius:11px;padding:10px 12px}
+    .ble-info{min-width:0;flex:1}
+    .ble-title{font-size:14px;font-weight:650;overflow-wrap:anywhere}
+    .ble-meta{display:flex;align-items:center;gap:8px;flex:none}
+    .ble-dbm{font-size:13px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+    /* Logs */
+    .filter-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:12px}
+    .chip{border:1px solid var(--line);background:var(--subtle);color:var(--muted-ink);border-radius:999px;padding:5px 11px;font-size:12px;font-weight:650;cursor:pointer}
+    .chip[data-active=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+    .log-list{display:flex;flex-direction:column;gap:6px;margin-top:12px}
+    .log-row{display:grid;grid-template-columns:auto auto 1fr;align-items:baseline;gap:8px;padding:8px 10px;border-radius:10px;background:var(--subtle);border:1px solid #e6eee9;font-size:13px;line-height:1.45}
+    .log-row[data-level=W]{background:#fef7ea;border-color:#f2dfbc}
+    .log-row[data-level=E]{background:#fdf2f1;border-color:#efc8c5}
+    .log-time{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:var(--muted);white-space:nowrap}
+    .log-tag{font-size:11px;font-weight:700;padding:1px 6px;border-radius:6px;background:var(--muted-bg);color:var(--muted-ink);white-space:nowrap}
+    .log-tag[data-tag=auto],.log-tag[data-tag=ctrl]{background:var(--pale);color:var(--accent)}
+    .log-msg{overflow-wrap:anywhere;color:var(--ink)}
+
+    /* Misc */
+    .note{margin-top:10px;font-size:13px;color:var(--muted)}
+    .note:empty{display:none}
+    .endpoint{overflow-wrap:anywhere}
+    .endpoint a{color:var(--accent);font-weight:650;text-decoration:none}
+    .endpoint a:hover{text-decoration:underline}
+    .wifi-address{margin-top:10px;font-size:14px}
+    details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;color:var(--muted);font-size:13px}
+    summary{cursor:pointer;font-weight:600;color:var(--ink)}
+    code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;background:var(--subtle);padding:2px 6px;border-radius:5px;color:var(--ink)}
+
+    @media(max-width:600px){
+      .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+      .grid-3{grid-template-columns:1fr 1fr}
+      .panel{padding:15px}
+      h1{font-size:19px}
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="shell hdr">
+      <div class="brand">
+        <h1>车控助手</h1>
+        <p>ESP32‑C3 / ML307A 开发板管理</p>
+      </div>
+      <div class="hdr-pills">
+        <span class="pill" id="network" data-tone="muted">连接中</span>
+        <span class="pill" id="running-partition" data-tone="muted">读取中</span>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs-wrap" aria-label="功能分区">
+    <div class="shell">
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab" id="tab-overview" role="tab" aria-selected="true" aria-controls="view-overview">总览</button>
+        <button type="button" class="tab" id="tab-ble" role="tab" aria-selected="false" aria-controls="view-ble">蓝牙</button>
+        <button type="button" class="tab" id="tab-logs" role="tab" aria-selected="false" aria-controls="view-logs">日志</button>
+        <button type="button" class="tab" id="tab-settings" role="tab" aria-selected="false" aria-controls="view-settings">设置</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="shell">
+    <!-- Tab 1: 总览与控车 -->
+    <div id="view-overview" role="tabpanel">
+      <div class="quick-strip">
+        <div class="quick-info">
+          <span class="pill" id="quick-ble-pill" data-tone="muted">蓝牙未绑定</span>
+          <span class="quick-rssi" id="quick-ble-rssi">— dBm</span>
+          <span class="label" id="quick-ble-name"></span>
+          <span class="pill" id="quick-legacy" data-tone="muted">老钥匙蓝牙 · 未配置</span>
+        </div>
+        <button type="button" id="goto-ble" class="secondary sm">蓝牙设置</button>
+      </div>
+
+      <section class="panel" aria-labelledby="control-heading">
+        <div class="bar">
+          <div>
+            <h2 id="control-heading">手动控车</h2>
+            <p class="label" id="control-policy">蓝牙优先 + 4G 兜底</p>
+          </div>
+          <span class="pill" id="control-state" data-tone="muted">等待操作</span>
+        </div>
+        <div class="door-actions">
+          <button type="button" id="unlock" class="secondary" disabled>解锁车门</button>
+          <button type="button" id="lock" disabled>锁车</button>
+        </div>
+        <p class="note" id="control-result" role="status"></p>
+        <p class="note" id="control-channel"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="vehicle-heading">
+        <div class="bar">
+          <div>
+            <h2 id="vehicle-heading">车辆概览</h2>
+            <p class="label">通过 4G 按需查询网关（不后台定时轮询）</p>
+          </div>
+          <button type="button" id="refresh" class="sm" disabled>刷新车况</button>
+        </div>
+        <div class="status-line" aria-live="polite">
+          <span class="pill" id="freshness" data-tone="muted">暂无车况</span>
+          <span class="label" id="reported"></span>
+        </div>
+        <dl class="metrics" id="metrics"></dl>
+        <p class="note" id="poll-state" role="status"></p>
+      </section>
+    </div>
+
+    <!-- Tab 2: 蓝牙与自动 -->
+    <div id="view-ble" role="tabpanel" hidden>
+      <section class="panel" aria-labelledby="ble-heading">
+        <div class="bar">
+          <div>
+            <h2 id="ble-heading">蓝牙钥匙</h2>
+            <p class="label">手机请用配对交换 IRK 识别随机 MAC；固定 MAC 信标可直接扫描绑定</p>
+          </div>
+          <span class="pill" id="ble-state" data-tone="muted">蓝牙初始化中</span>
+        </div>
+
+        <div class="ble-hero">
+          <div class="ble-head">
+            <div>
+              <p class="ble-name" id="ble-bound-name">未绑定设备</p>
+              <p class="label" id="ble-bound-addr">点击下方「开启手机配对」或在扫描列表中绑定设备</p>
+            </div>
+            <button type="button" id="ble-unbind" class="secondary sm" hidden>解除绑定</button>
+          </div>
+          <div class="ble-rssi-row">
+            <span class="ble-rssi" id="ble-rssi">— dBm</span>
+            <span class="label" id="ble-source" hidden></span>
+          </div>
+          <p class="label" id="ble-detail" style="margin-top:4px">正在读取蓝牙状态</p>
+          <p class="ble-event" id="ble-last-event" hidden></p>
+        </div>
+
+        <div class="actions">
+          <button type="button" id="ble-pair" disabled>开启手机配对</button>
+          <button type="button" id="ble-scan" class="secondary" disabled>扫描附近</button>
+          <span class="label" id="ble-scan-detail">尚未扫描</span>
+        </div>
+        <p class="pair-banner" id="ble-pair-note" hidden></p>
+        <div class="ble-list" id="ble-list"></div>
+
+        <details>
+          <summary>手动输入固定 MAC 绑定</summary>
+          <form id="ble-manual-form" action="/" method="post">
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="ble-manual-addr">蓝牙 MAC 地址</label>
+                <input id="ble-manual-addr" placeholder="AA:BB:CC:DD:EE:FF" maxlength="17"
+                  pattern="[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+              </div>
+              <div>
+                <label class="field-label" for="ble-manual-name">备注名称（可选）</label>
+                <input id="ble-manual-name" placeholder="例如 车钥匙信标" maxlength="64" autocomplete="off">
+              </div>
+            </div>
+            <div class="actions"><button type="submit" class="secondary sm">绑定此地址</button></div>
+          </form>
+        </details>
+        <p class="note" id="ble-result" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="auto-heading">
+        <div class="bar">
+          <div>
+            <h2 id="auto-heading">自动化设置</h2>
+            <p class="label">靠近按确认包数触发（默认 1 包极速解锁），远离需连续 3 包防误锁；网关确认车速为 0 后下发</p>
+          </div>
+          <span class="pill" id="auto-mode" data-tone="muted">未开启</span>
+        </div>
+        <form id="auto-form" action="/" method="post">
+          <div class="switch-list">
+            <label class="switch-row" for="auto-unlock">
+              <span>靠近自动解锁<span class="switch-desc">信号强于等于靠近阈值时解锁</span></span>
+              <input id="auto-unlock" type="checkbox">
+            </label>
+            <label class="switch-row" for="auto-lock">
+              <span>远离自动锁车<span class="switch-desc">信号弱于等于远离阈值时锁车</span></span>
+              <input id="auto-lock" type="checkbox">
+            </label>
+            <label class="switch-row" for="auto-dry-run">
+              <span>仅记录演练（不下发指令）<span class="switch-desc">仅记录拟触发事件与信号，便于现场调阈值</span></span>
+              <input id="auto-dry-run" type="checkbox">
+            </label>
+          </div>
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="auto-near">靠近阈值 (dBm)</label>
+              <input id="auto-near" type="number" min="-100" max="-20" step="1" value="-60" required>
+            </div>
+            <div>
+              <label class="field-label" for="auto-far">远离阈值 (dBm)</label>
+              <input id="auto-far" type="number" min="-110" max="-21" step="1" value="-82" required>
+            </div>
+            <div>
+              <label class="field-label" for="auto-cooldown">冷却时间 (秒)</label>
+              <input id="auto-cooldown" type="number" min="5" max="3600" step="1" value="30" required>
+            </div>
+            <div>
+              <label class="field-label" for="auto-timeout">信号丢失重置 (秒)</label>
+              <input id="auto-timeout" type="number" min="12" max="300" step="1" value="45" required>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="auto-near-samples">靠近解锁确认包数</label>
+            <select id="auto-near-samples">
+              <option value="1">1 包（极速解锁 · 推荐，收到即触发）</option>
+              <option value="2">2 包（快速防抖 · ≥300 ms）</option>
+              <option value="3">3 包（稳健防抖 · ≥800 ms）</option>
+            </select>
+          </div>
+          <div class="actions">
+            <button type="submit" id="auto-save">保存自动化设置</button>
+          </div>
+        </form>
+        <p class="note" id="auto-result" role="status"></p>
+      </section>
+      <section class="panel" aria-labelledby="legacy-heading">
+        <div class="bar">
+          <h2 id="legacy-heading">老钥匙车机直连</h2>
+          <span class="pill" id="legacy-state" data-tone="muted">未配置</span>
+        </div>
+        <form id="legacy-form" autocomplete="off">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="legacy-mode">控车策略</label>
+              <select id="legacy-mode">
+                <option value="ble_first">蓝牙优先 + 4G 兜底</option>
+                <option value="ble_only">仅蓝牙</option>
+                <option value="cloud_only">仅 4G</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="legacy-addr-type">车机地址类型</label>
+              <select id="legacy-addr-type">
+                <option value="0">公开（Public）</option>
+                <option value="1">随机（Random）</option>
+              </select>
+            </div>
+          </div>
+          <label class="field-label" for="legacy-mac">车机 MAC</label>
+          <input id="legacy-mac" maxlength="17" spellcheck="false">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="legacy-uid">手机号</label>
+              <input type="password" id="legacy-uid" inputmode="numeric" maxlength="11" placeholder="11 位，留空不改">
+            </div>
+            <div>
+              <label class="field-label" for="legacy-pwd">蓝牙密码</label>
+              <input type="password" id="legacy-pwd" maxlength="28" placeholder="28 位 hex，留空不改">
+            </div>
+          </div>
+          <p class="note" id="legacy-creds"></p>
+          <div class="switch-list">
+            <label class="switch-row" for="legacy-preconnect">
+              <span>远距预连提速（默认开）</span>
+              <input type="checkbox" id="legacy-preconnect" checked>
+            </label>
+          </div>
+          <div class="actions">
+            <button type="submit" id="legacy-save">保存老钥匙设置</button>
+            <button type="button" id="legacy-disconnect" disabled>断开车机</button>
+          </div>
+        </form>
+        <form id="legacy-seed-form" class="legacy-storage">
+          <label class="field-label" for="legacy-file">种子表 bydseed.bin（262,272 B）</label>
+          <input id="legacy-file" type="file" accept=".bin,application/octet-stream">
+          <p class="note" id="legacy-seed-state">未上传</p>
+          <div class="actions">
+            <button type="submit" id="legacy-upload">上传种子表</button>
+            <button type="button" id="legacy-clear-seed" class="danger">清空种子表</button>
+            <button type="button" id="legacy-clear-creds" class="danger">清空凭据</button>
+          </div>
+        </form>
+        <p class="note" id="legacy-result" role="status"></p>
+      </section>
+    </div>
+
+    <!-- Tab 3: 实车测试日志 -->
+    <div id="view-logs" role="tabpanel" hidden>
+      <section class="panel" aria-labelledby="logs-heading">
+        <div class="bar">
+          <div>
+            <h2 id="logs-heading">实车测试日志</h2>
+            <p class="label">内存保留最近 80 条；断电独立保留 20 条常规记录 + 15 条异常/失败记录（不被正常解锁顶掉）</p>
+          </div>
+          <span class="pill" id="logs-count" data-tone="muted">0 条</span>
+        </div>
+        <div class="filter-bar">
+          <button type="button" class="chip" id="log-filter-all" data-active="true">全部</button>
+          <button type="button" class="chip" id="log-filter-err" data-active="false">异常/失败</button>
+          <button type="button" class="chip" id="log-filter-ble" data-active="false">蓝牙与自动</button>
+          <button type="button" class="chip" id="log-filter-ctrl" data-active="false">控车与 4G</button>
+        </div>
+        <div class="actions">
+          <button type="button" id="logs-refresh" class="sm">刷新日志</button>
+          <button type="button" id="logs-copy" class="secondary sm">复制日志</button>
+          <button type="button" id="logs-clear" class="secondary sm">清空日志</button>
+        </div>
+        <p class="note" id="logs-result" role="status"></p>
+        <div class="log-list" id="log-list"></div>
+      </section>
+    </div>
+
+    <!-- Tab 4: 系统设置 -->
+    <div id="view-settings" role="tabpanel" hidden>
+      <section class="panel" aria-labelledby="gateway-heading">
+        <div class="bar">
+          <div>
+            <h2 id="gateway-heading">网关设置</h2>
+            <p class="label">网关地址由固件构建配置设置。</p>
+          </div>
+          <span class="pill" id="token-state" data-tone="muted">令牌未设置</span>
+        </div>
+        <p class="note" id="hotspot-token" hidden>连接开发板热点（192.168.4.1）后可修改网关令牌。</p>
+        <form id="token-form" action="/" method="post" hidden>
+          <label class="field-label" for="token">访问令牌</label>
+          <input id="token" type="password" maxlength="64" minlength="64" pattern="[0-9a-fA-F]{64}"
+            autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="token-help">
+          <p class="label" id="token-help" style="margin-top:6px">输入 64 位十六进制令牌。配置后会保存到开发板，断电重启自动重连 4G。</p>
+          <div class="actions">
+            <button type="submit">保存令牌</button>
+            <button type="button" id="clear" class="secondary" disabled>清除令牌</button>
+          </div>
+        </form>
+        <p class="note" id="config-result" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="wifi-heading">
+        <div class="bar">
+          <div>
+            <h2 id="wifi-heading">局域网接入</h2>
+            <p class="label" id="wifi-ssid">未连接路由器</p>
+          </div>
+          <span class="pill" id="wifi-state" data-tone="muted">读取中</span>
+        </div>
+        <p class="endpoint wifi-address" id="wifi-address" hidden>局域网地址 <a id="wifi-url"></a></p>
+        <details id="lan-credentials" hidden>
+          <summary>查看局域网登录口令</summary>
+          <p style="margin-top:8px">用户名 <code>admin</code>　口令 <code id="lan-code"></code></p>
+        </details>
+        <p class="note" id="hotspot-wifi" hidden>连接开发板热点（192.168.4.1）后可修改 Wi‑Fi 设置。</p>
+        <form id="wifi-form" action="/" method="post" hidden>
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="wifi-name">2.4 GHz Wi‑Fi 名称</label>
+              <input id="wifi-name" maxlength="32" autocomplete="off" required>
+            </div>
+            <div>
+              <label class="field-label" for="wifi-password">Wi‑Fi 密码</label>
+              <input id="wifi-password" type="password" minlength="8" maxlength="64" autocomplete="off" required>
+            </div>
+          </div>
+          <p class="label" style="margin-top:6px">连接成功后自动保存，开发板热点继续保持可用。</p>
+          <div class="actions">
+            <button type="submit">连接 Wi‑Fi</button>
+            <button type="button" id="forget" class="secondary" disabled>忘记网络</button>
+          </div>
+        </form>
+        <div class="actions">
+          <button type="button" id="wifi-radio-off" class="secondary sm">关闭板载 Wi‑Fi（省电 / 蓝牙独占）</button>
+        </div>
+        <p class="label" style="margin-top:6px">提示：随时按一下开发板上的 <strong>BOOT 键</strong> 即可切换开启或关闭板载 Wi‑Fi，状态断电记忆。</p>
+        <p class="note" id="wifi-result" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="ota-heading">
+        <h2 id="ota-heading">固件升级 (OTA)</h2>
+        <dl class="metrics" style="margin-top:12px">
+          <div class="metric"><dt>当前分区</dt><dd id="ota-partition">—</dd></div>
+          <div class="metric"><dt>备用分区</dt><dd id="ota-target">—</dd></div>
+          <div class="metric"><dt>固件版本</dt><dd id="ota-version">—</dd></div>
+          <div class="metric"><dt>编译时间</dt><dd id="ota-compiled-at">—</dd></div>
+        </dl>
+        <div class="actions">
+          <label class="field-label" for="ota-file">应用固件 (.bin)</label>
+          <input id="ota-file" type="file" accept=".bin">
+          <button type="button" id="ota-upload" disabled>上传并升级</button>
+        </div>
+        <p class="note" id="ota-result" role="status"></p>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    'use strict';
+    const byId = id => document.getElementById(id);
+    const tabNames = ['overview', 'ble', 'logs', 'settings'];
+    let activeTab = 'overview';
+    function selectTab(active) {
+      activeTab = active;
+      for (const name of tabNames) {
+        const isCurrent = name === active;
+        const btn = byId('tab-' + name);
+        const view = byId('view-' + name);
+        if (btn) btn.setAttribute ? btn.setAttribute('aria-selected', isCurrent ? 'true' : 'false') : (btn.ariaSelected = isCurrent ? 'true' : 'false');
+        if (view) view.hidden = !isCurrent;
+      }
+      if (active === 'logs') refreshLogs();
+    }
+    for (const name of tabNames) {
+      byId('tab-' + name).addEventListener('click', () => selectTab(name));
+    }
+    byId('goto-ble').addEventListener('click', () => selectTab('ble'));
+
+    const fields = [
+      ['elecPercent', '电量', '%'], ['oilPercent', '油量', '%'],
+      ['evEndurance', '纯电续航', ' km'], ['oilEndurance', '燃油续航', ' km'],
+      ['totalMileage', '总里程', ' km'], ['chargingPower', '充电功率', ' kW'],
+      ['recentlyFiftyAverageEle', '近 50 km 电耗', ' kWh/100km'],
+      ['recentlyFiftyAverageFuel', '近 50 km 油耗', ' L/100km'],
+      ['totalConsumption', '累计能耗', ''],
+      ['chargeTime', '充电剩余', '']
+    ];
+    const metricValues = new Map();
+    for (const [key, label] of fields) {
+      const tile = document.createElement('div');
+      tile.className = 'metric';
+      const title = document.createElement('dt');
+      title.textContent = label;
+      const value = document.createElement('dd');
+      value.textContent = '—';
+      tile.append(title, value);
+      byId('metrics').append(tile);
+      metricValues.set(key, value);
+    }
+    const networkText = {
+      waiting_token: '等待令牌', registering: '4G 注册中', dialing: '4G 拨号中',
+      syncing_clock: '校时中', online: '4G 已连接', reconnecting: '4G 重连中', stopped: '已停止'
+    };
+    const resultText = {
+      idle: '', refreshing: '正在向网关读取车况…', fresh: '刷新完成',
+      stale: '网关返回了上次上报的车况', unavailable: '网关暂未返回可用车况',
+      auth_rejected: '网关拒绝了当前令牌，请到「系统设置」更新后重试。', transport_error: '暂时无法连接网关，请稍后重试。'
+    };
+    const wifiText = {
+      disabled: '未连接路由器', joining: '正在连接', retrying: '连接失败，正在重试',
+      connected: '局域网已连接', subnet_conflict: '网段与热点冲突', radio_off: '板载 Wi‑Fi 已关闭'
+    };
+    const controlStates = {
+      idle: '等待操作', queued: '等待提交', routing: '选择控车通道', ble_running: '蓝牙执行中', submitting: '正在提交',
+      in_progress: '等待车辆确认', checking: '正在查询结果', confirmed: '车辆已确认',
+      blocked: '网关已拦截', not_sent: '指令未发送', unconfirmed: '车辆未确认', unknown: '结果未知',
+      simulated: '演练记录', retrying: '稍后重试'
+    };
+    const controlReasons = {
+      stationary_not_confirmed: '车况过期或车辆未确认静止，网关已拦截。',
+      precheck_rejected: '车辆服务拒绝了前置检查。',
+      precheck_unavailable: '网关暂未取得有效车况。',
+      invalid_report_time: '网关返回的车况时间无效。',
+      vehicle_selection_required: '请在网关后台选择车辆。',
+      vehicle_not_found: '网关未找到已配置车辆。',
+      vehicle_busy: '网关正在处理其他车辆请求。',
+      account_not_configured: '请先在网关后台配置车辆账号。',
+      unauthorized: '网关拒绝了令牌，请检查配置。',
+      gateway_auth_rejected: '网关拒绝了控车授权，请检查令牌。',
+      maintenance_busy: '设备正在维护，将在信号满足条件时重新检查。',
+      ota_busy: '固件正在升级，将在信号满足条件时重新检查。',
+      target_state_unconfirmed: '车辆未上报目标状态，请核对实际锁状态。',
+      lookup_unauthorized: '网关拒绝了结果查询，请核对实际锁状态。',
+      result_timeout: '等待确认超时，请核对实际锁状态。',
+      token_changed: '令牌已更改，请核对当前指令的实际结果。',
+      device_offline: '开发板 4G 已断开。',
+      token_missing: '网关令牌未配置，5 秒后重新检查。',
+      control_busy: '已有控车指令进行中，5 秒后重新检查。',
+      signal_changed: '蓝牙信号已变化，5 秒后重新检查。',
+      config_changed: '自动化设置已变更，已取消发送。',
+      dry_run_recorded: '仅演练记录，未向网关下发指令。',
+      queue_expired: '指令未能及时开始，已取消。',
+      mode_changed: '控车策略已变更，已取消发送。',
+      ble_not_ready: '请检查老钥匙种子表和凭据。',
+      ble_seed_invalid: '种子表的认证帧格式不正确，请重新上传。',
+      ble_radio_busy: '暂时无法借用蓝牙连接。',
+      ble_connect: '未能找到或连接车机。',
+      ble_disc_svc: '未能发现车机蓝牙服务。',
+      ble_disc_chr: '未能发现车机蓝牙特征。',
+      ble_disc_dsc: '未能发现车机通知描述符。',
+      ble_cccd: '未能订阅车机通知。',
+      ble_wake_ver_write: '未能发送唤醒或版本查询指令。',
+      ble_wake_ver_timeout: '未收到车机版本应答。',
+      ble_wake_ver_invalid: '车机版本应答无效。',
+      ble_ka_write: '未能发送车机密钥协商指令。',
+      ble_ka_timeout: '未收到车机密钥协商应答。',
+      ble_ka_invalid: '车机密钥协商失败。',
+      ble_auth_write: '未能发送车机鉴权指令。',
+      ble_auth_timeout: '未能及时完成车机鉴权。',
+      ble_auth_fail: '车机鉴权失败，请核对种子表和凭据。',
+      ble_cancelled: '控车已取消，车机蓝牙正在断开或信号已变化。',
+      ble_write_failed: '蓝牙控车帧未能发出。',
+      ble_ctrl_no_ack: '蓝牙控车帧已发出，回执未知。请核对车辆实际状态。',
+      ble_ctrl_rejected: '车机拒绝执行该动作。'
+    };
+    const bleDetailText = {
+      ble_unavailable: '蓝牙模块正在初始化',
+      unbound: '尚未绑定设备，推荐用手机系统蓝牙配对或扫描固定 MAC 设备',
+      auto_disabled: '已绑定设备，自动控车未开启（尚未发现信号）',
+      monitoring_only: '自动控车未开启（实时信号监测中）',
+      auto_busy: '正在处理自动控车，请等待结果',
+      searching: '尚未发现已绑定设备，持续监测中',
+      between_thresholds: '处于靠近与远离阈值之间',
+      auto_unlock_off: '靠近自动解锁已关闭',
+      auto_lock_off: '远离自动锁车已关闭',
+      handled_near: '本次靠近已处理，远离后可再次触发',
+      handled_far: '本次远离已处理，靠近后可再次触发',
+      confirming_near: '已达到靠近阈值，正在确认稳定信号',
+      confirming_far: '已达到远离阈值，正在确认稳定信号'
+    };
+    const addrTypeText = {
+      public: '固定MAC',
+      static: '固定MAC',
+      rpa: '随机RPA · 手机请配对',
+      nrpa: '临时随机MAC',
+      resolved: '已解析配对手机'
+    };
+    const actionLabels = { unlock: '解锁车门', lock: '锁车' };
+    const legacyModes = { ble_first: '蓝牙优先 + 4G 兜底', ble_only: '仅蓝牙', cloud_only: '仅 4G' };
+    const controlChannels = { ble: '老钥匙蓝牙', cloud: '4G', cloud_fallback: '4G 兜底' };
+    const legacyStages = {
+      prepare: '准备连接', scan_connect: '查找车机', discover: '发现车机服务', subscribe: '订阅车机通知', wake: '唤醒车机',
+      version: '查询版本', ka: '密钥协商', auth: '车机鉴权', control: '等待控车回执', disconnect: '断开车机'
+    };
+    const timeFormat = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+    });
+    const shortTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+    });
+    const logTagLabels = { ble: '蓝牙', auto: '自动', ctrl: '控车', '4g': '4G', wifi: 'Wi‑Fi', sys: '系统' };
+    const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+    let updateInProgress = false;
+    let devicesInProgress = false;
+    let logsInProgress = false;
+    let mutationInProgress = false;
+    let otaBusy = false;
+    let otaRebooting = false;
+    let otaTarget = '';
+    let logEntries = [];
+    let logFilter = 'all';
+    let configured = false;
+    let refreshAvailable = false;
+    let wifiConfigured = false;
+    let canControl = false;
+    let legacyBusy = false;
+    let legacyConnected = false;
+    let legacyHasSeed = false;
+    let legacyHasCreds = false;
+    let lastLegacyConfigKey = '';
+    let storedLegacyMac = '';
+    let controlId = '';
+    let controlReceipt = null;
+    let bleReady = false;
+    let bleScanning = false;
+    let blePairing = false;
+    let bleKeyName = '';
+    let bleBoundAddress = '';
+    let bleDevices = [];
+    let lastBleConfigKey = '';
+    let lastScanState = '';
+    let lastScanCount = -1;
+
+    function updateButtons() {
+      byId('refresh').disabled = mutationInProgress || !refreshAvailable;
+      byId('clear').disabled = mutationInProgress || !configured;
+      byId('forget').disabled = mutationInProgress || !wifiConfigured;
+      const locked = mutationInProgress || otaBusy || Boolean(controlReceipt && Date.now() < controlReceipt.expires);
+      byId('unlock').disabled = locked || !canControl;
+      byId('lock').disabled = byId('unlock').disabled;
+      byId('legacy-save').disabled = locked || legacyBusy;
+      byId('legacy-disconnect').disabled = mutationInProgress || !legacyConnected;
+      byId('legacy-upload').disabled = locked || legacyBusy;
+      byId('legacy-clear-seed').disabled = locked || legacyBusy || !legacyHasSeed;
+      byId('legacy-clear-creds').disabled = locked || legacyBusy || !legacyHasCreds;
+      byId('ble-pair').disabled = mutationInProgress || !bleReady;
+      byId('ble-scan').disabled = mutationInProgress || !bleReady;
+      byId('ble-unbind').disabled = mutationInProgress || !bleBoundAddress;
+      byId('auto-save').disabled = mutationInProgress;
+      byId('wifi-radio-off').disabled = mutationInProgress;
+      byId('ota-file').disabled = mutationInProgress || otaBusy;
+      byId('ota-upload').disabled = byId('ota-file').disabled || !otaTarget;
+    }
+
+    function renderFirmware(firmware) {
+      otaBusy = Boolean(firmware.otaBusy);
+      otaTarget = firmware.nextPartition || '';
+      byId('ota-partition').textContent = firmware.partition || '—';
+      byId('ota-target').textContent = otaTarget || '—';
+      byId('ota-version').textContent = firmware.version || '—';
+      byId('ota-compiled-at').textContent = firmware.compiledAt || '—';
+      byId('running-partition').textContent = firmware.partition ? '分区 ' + firmware.partition : '分区未知';
+      byId('running-partition').dataset.tone = firmware.partition ? 'ok' : 'muted';
+    }
+
+    function renderLegacy(legacy) {
+      const mode = legacy.mode || 'ble_first';
+      legacyBusy = Boolean(legacy.busy);
+      legacyConnected = Boolean(legacy.connected);
+      legacyHasSeed = Boolean(legacy.hasSeed);
+      legacyHasCreds = Boolean(legacy.hasUid || legacy.hasPwd);
+      storedLegacyMac = legacy.carMac || '';
+      const preconnecting = !legacyBusy &&
+        ['scan_connect', 'discover', 'subscribe', 'wake', 'version', 'ka', 'auth'].includes(legacy.stage);
+      const status = legacyBusy ? (legacyStages[legacy.stage] || '执行中') :
+        mode === 'cloud_only' ? '仅 4G' : !legacy.ready ? '未配置' : preconnecting ? '预连中' :
+        legacy.authenticated && legacy.stage === 'ready' ? '已预连就绪' :
+        '已就绪';
+      const tone = legacyBusy || preconnecting ? 'warn' : mode !== 'cloud_only' && legacy.ready ? 'ok' : 'muted';
+      byId('quick-legacy').textContent = '老钥匙蓝牙 · ' + status;
+      byId('quick-legacy').dataset.tone = tone;
+      byId('legacy-state').textContent = status;
+      byId('legacy-state').dataset.tone = tone;
+      byId('control-policy').textContent = legacyModes[mode] || legacyModes.ble_first;
+      byId('legacy-seed-state').textContent = legacyHasSeed ?
+        '种子表已就绪 · ' + numberFormat.format(legacy.seedSize) + ' B' : '尚未载入种子表';
+      byId('legacy-creds').textContent = '手机号' + (legacy.hasUid ? '已保存' : '未配置') +
+        ' · 蓝牙密码' + (legacy.hasPwd ? '已保存' : '未配置');
+      const addrType = String(legacy.carAddrType || 0);
+      const preconnect = legacy.preconnect !== false;
+      const configKey = [mode, storedLegacyMac, addrType, preconnect].join('|');
+      if (configKey !== lastLegacyConfigKey) {
+        lastLegacyConfigKey = configKey;
+        byId('legacy-mode').value = mode;
+        byId('legacy-mac').value = storedLegacyMac;
+        byId('legacy-addr-type').value = addrType;
+        byId('legacy-preconnect').checked = preconnect;
+      }
+    }
+
+    function renderControl(data) {
+      const control = data.control || { state: 'idle' };
+      const legacy = data.legacy || {};
+      renderLegacy(legacy);
+      const cloudReady = data.network === 'online' && configured && data.result !== 'auth_rejected';
+      const bleReady = legacy.ready && legacy.mode !== 'cloud_only';
+      canControl = !control.pending && !legacyBusy && (bleReady || (legacy.mode !== 'ble_only' && cloudReady));
+      controlId = control.id || '';
+      if (controlReceipt && controlId !== controlReceipt.previousId) controlReceipt = null;
+      if (controlReceipt) {
+        if (Date.now() < controlReceipt.expires) return;
+        byId('control-state').textContent = '提交结果未知';
+        byId('control-state').dataset.tone = 'warn';
+        byId('control-result').textContent = '请先核对车辆实际状态。';
+        return;
+      }
+      byId('control-state').textContent = control.reason === 'ble_ctrl_rejected' ? '车机已拒绝' :
+        (controlStates[control.state] || '状态未知');
+      byId('control-state').dataset.tone = control.state === 'confirmed' ? 'ok' :
+        ['blocked', 'not_sent', 'unconfirmed', 'unknown'].includes(control.state) ? 'warn' : 'muted';
+      const action = actionLabels[control.action];
+      const prefix = control.source === 'auto' ? '自动 · ' : '';
+      let detail = controlReasons[control.reason] || '';
+      if (action && control.state === 'confirmed') detail = '车辆已确认' + action + '。';
+      if (action && control.pending) detail = action + '请求正在处理。';
+      if (action && !detail) detail = action + ' · ' + (controlStates[control.state] || '状态未知');
+      if (Number.isInteger(control.rejectCode)) {
+        detail += '（拒绝码 0x' + control.rejectCode.toString(16).toUpperCase().padStart(2, '0') + '）';
+      }
+      byId('control-result').textContent = detail ? prefix + detail : '';
+      const channel = controlChannels[control.channel] || '';
+      byId('control-channel').textContent = control.channel === 'ble' && control.preconnHit ?
+        '蓝牙直连(预连)' + (Number.isFinite(control.lastMs) ? ' ' + numberFormat.format(control.lastMs / 1000) + 's' : '') :
+        channel + (channel && Number.isFinite(control.lastMs) ? ' · ' + numberFormat.format(control.lastMs) + ' ms' : '');
+    }
+
+    function renderBleDevices() {
+      const list = byId('ble-list');
+      list.textContent = '';
+      for (const dev of bleDevices) {
+        const row = document.createElement('div');
+        row.className = 'ble-row';
+        const info = document.createElement('div');
+        info.className = 'ble-info';
+        const name = document.createElement('div');
+        name.className = 'ble-title';
+        name.textContent = dev.name || '未命名设备';
+        const addr = document.createElement('div');
+        addr.className = 'label';
+        const kind = addrTypeText[dev.addrType] || '';
+        addr.textContent = kind ? dev.address + ' · ' + kind : dev.address;
+        info.append(name, addr);
+        const meta = document.createElement('div');
+        meta.className = 'ble-meta';
+        const rssi = document.createElement('span');
+        rssi.className = 'ble-dbm';
+        rssi.textContent = dev.rssi + ' dBm';
+        meta.append(rssi);
+        if (dev.address === bleBoundAddress || dev.addrType === 'resolved') {
+          const bound = document.createElement('span');
+          bound.className = 'pill';
+          bound.textContent = '已绑定';
+          meta.append(bound);
+        } else {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'secondary sm';
+          btn.textContent = '绑定';
+          btn.disabled = mutationInProgress;
+          btn.addEventListener('click', () => bindBle(dev.address, dev.name || ''));
+          meta.append(btn);
+        }
+        row.append(info, meta);
+        list.append(row);
+      }
+    }
+
+    function formatEventTime(ev) {
+      if (ev.at) return timeFormat.format(ev.at);
+      if (Number.isFinite(ev.ageMs) && ev.ageMs >= 0) return Math.round(ev.ageMs / 1000) + ' 秒前';
+      return '';
+    }
+
+    function renderBle(data) {
+      const ble = data.ble;
+      if (!ble) return;
+      bleReady = Boolean(ble.ready);
+      const wasScanning = bleScanning;
+      bleScanning = Boolean(ble.scanning);
+      blePairing = Boolean(ble.pairing);
+      bleKeyName = ble.keyName || '';
+      const prevBound = bleBoundAddress;
+      bleBoundAddress = ble.address || '';
+      const autoOn = Boolean(ble.autoUnlock || ble.autoLock);
+
+      let stateText = '未绑定';
+      let stateTone = 'muted';
+      if (!bleReady) {
+        stateText = '蓝牙初始化中';
+      } else if (blePairing) {
+        stateText = '等待手机配对';
+        stateTone = 'ok';
+      } else if (bleScanning) {
+        stateText = '正在扫描附近';
+        stateTone = 'ok';
+      } else if (bleBoundAddress) {
+        stateText = autoOn ? (ble.dryRun ? '演练监测中' : '自动感应中') :
+          ble.connected ? '手机已连接' : '信号监测中';
+        stateTone = autoOn ? (ble.dryRun ? 'warn' : 'ok') : ble.connected ? 'ok' : 'muted';
+      }
+      byId('ble-state').textContent = stateText;
+      byId('ble-state').dataset.tone = stateTone;
+
+      const rssiStr = typeof ble.rssi === 'number' ? ble.rssi + ' dBm' : '— dBm';
+      byId('quick-ble-pill').textContent = '蓝牙 · ' + stateText;
+      byId('quick-ble-pill').dataset.tone = stateTone;
+      byId('quick-ble-rssi').textContent = rssiStr;
+      byId('quick-ble-name').textContent = bleBoundAddress ? (ble.name || bleBoundAddress) : '';
+
+      byId('ble-bound-name').textContent = bleBoundAddress ? (ble.name || '未命名设备') : '未绑定设备';
+      const tags = [];
+      if (bleBoundAddress) {
+        tags.push(bleBoundAddress);
+        if (ble.hasIrk) tags.push('IRK 已保存');
+        if (ble.connected) tags.push('已连接');
+        if (ble.saved) tags.push('已保存');
+      }
+      byId('ble-bound-addr').textContent = bleBoundAddress
+        ? tags.join(' · ')
+        : '点击下方「开启手机配对」或在扫描列表中绑定设备';
+      byId('ble-unbind').hidden = !bleBoundAddress;
+      byId('ble-rssi').textContent = rssiStr;
+
+      const srcEl = byId('ble-source');
+      let srcText = '';
+      if (ble.signalSource === 'connected') srcText = '已配对蓝牙连接（锁屏稳定测距）';
+      else if (ble.signalSource === 'irk_rpa') srcText = 'IRK 自动解析随机 MAC' + (ble.resolvedRpa ? ' (' + ble.resolvedRpa + ')' : '');
+      else if (ble.signalSource === 'irk_hw') srcText = 'IRK 硬件解析手机随机 MAC';
+      else if (ble.signalSource === 'direct') srcText = '固定 MAC 广播';
+      else if (ble.hasIrk) srcText = '已开启 IRK 解析与自动回连';
+      srcEl.hidden = !srcText;
+      srcEl.textContent = srcText;
+
+      let detail = bleDetailText[ble.detail] || '';
+      if (ble.detail === 'cooldown') detail = '操作冷却中，还需 ' + (ble.cooldown || 0) + ' 秒';
+      byId('ble-detail').textContent = detail;
+
+      const pairBtn = byId('ble-pair');
+      const pairNote = byId('ble-pair-note');
+      if (blePairing) {
+        pairBtn.textContent = '停止配对 (' + (ble.pairRemaining || 0) + 's)';
+        pairNote.hidden = false;
+        pairNote.textContent = '请在手机「设置 → 蓝牙」中搜索并配对 ' + (bleKeyName || 'QCBY-Key') +
+          '，弹出提示时点「配对」即可自动保存 IRK 并识别随机 MAC。';
+      } else {
+        pairBtn.textContent = ble.hasIrk ? '重新配对手机' : '开启手机配对';
+        if (ble.pairState === 'paired' && bleBoundAddress) {
+          pairNote.hidden = false;
+          pairNote.textContent = '手机配对成功，开发板已记住 IRK（' + (bleKeyName || 'QCBY-Key') + '）。';
+        } else if (ble.pairState === 'save_failed') {
+          pairNote.hidden = false;
+          pairNote.textContent = '配对设置保存失败，请重试。';
+        } else if (ble.pairState === 'timeout') {
+          pairNote.hidden = false;
+          pairNote.textContent = '配对窗口已超时关闭，如需绑定请重新点击「开启手机配对」。';
+        } else {
+          pairNote.hidden = true;
+          pairNote.textContent = '';
+        }
+      }
+
+      const ev = ble.lastEvent || {};
+      const evEl = byId('ble-last-event');
+      if (ev.action) {
+        const label = actionLabels[ev.action] || ev.action;
+        const mode = ev.mode === 'dry_run' ? '演练拟触发' : '自动触发';
+        const stateLabel = controlStates[ev.state] || ev.state || '';
+        const reasonLabel = controlReasons[ev.reason] || '';
+        const when = formatEventTime(ev);
+        evEl.hidden = false;
+        evEl.textContent = '最近事件' + (when ? ' · ' + when : '') + '\n' +
+          mode + ' ' + label + ' (' + ev.rssi + ' dBm) · ' + stateLabel +
+          (reasonLabel ? ' · ' + reasonLabel : '');
+      } else {
+        evEl.hidden = true;
+        evEl.textContent = '';
+      }
+
+      byId('ble-scan').textContent = bleScanning ? '停止扫描' : '扫描附近';
+      const count = ble.scanCount || 0;
+      if (bleScanning) {
+        byId('ble-scan-detail').textContent = '正在扫描附近 BLE 广播 · ' + count + ' 个设备';
+      } else if (ble.scanState === 'done') {
+        byId('ble-scan-detail').textContent = count ? '扫描结束 · ' + count + ' 个设备' : '扫描结束，未发现附近广播';
+      } else if (ble.scanState === 'failed') {
+        byId('ble-scan-detail').textContent = '扫描未能启动，请稍后重试';
+      } else {
+        byId('ble-scan-detail').textContent = '尚未扫描';
+      }
+
+      byId('auto-mode').textContent = !autoOn ? '未开启' : ble.dryRun ? '演练模式' : '自动控车已开启';
+      byId('auto-mode').dataset.tone = !autoOn ? 'muted' : ble.dryRun ? 'warn' : 'ok';
+
+      const configKey = [bleBoundAddress, ble.autoUnlock, ble.autoLock, ble.dryRun,
+        ble.near, ble.far, ble.cooldownSeconds, ble.signalTimeoutSeconds, ble.nearSamples].join('|');
+      if (configKey !== lastBleConfigKey) {
+        lastBleConfigKey = configKey;
+        byId('auto-unlock').checked = Boolean(ble.autoUnlock);
+        byId('auto-lock').checked = Boolean(ble.autoLock);
+        byId('auto-dry-run').checked = Boolean(ble.dryRun);
+        byId('auto-near').value = String(ble.near ?? -60);
+        byId('auto-far').value = String(ble.far ?? -82);
+        byId('auto-cooldown').value = String(ble.cooldownSeconds ?? 30);
+        byId('auto-timeout').value = String(ble.signalTimeoutSeconds ?? 45);
+        byId('auto-near-samples').value = String(ble.nearSamples ?? 1);
+      }
+
+      if (prevBound !== bleBoundAddress) renderBleDevices();
+      if (bleScanning || wasScanning || ble.scanState !== lastScanState || count !== lastScanCount) {
+        lastScanState = ble.scanState || '';
+        lastScanCount = count;
+        if (bleScanning || count > 0 || wasScanning) refreshBleDevices();
+      }
+    }
+
+    function render(data) {
+      configured = data.tokenConfigured;
+      refreshAvailable = configured && data.result !== 'auth_rejected' && data.result !== 'refreshing' &&
+        data.network !== 'stopped';
+      byId('network').textContent = networkText[data.network] || '网络状态未知';
+      byId('network').dataset.tone = data.network === 'online' ? 'ok' : 'muted';
+      renderFirmware(data.firmware || {});
+      byId('token-state').textContent = data.result === 'auth_rejected' ? '令牌被拒绝' :
+        configured ? '令牌已保存' : '令牌未设置';
+      byId('token-state').dataset.tone = data.result === 'auth_rejected' ? 'warn' : configured ? 'ok' : 'muted';
+      byId('freshness').textContent = !data.reportedAt ? '暂无车况' : data.stale ? '过期车况' : '新鲜车况';
+      byId('freshness').dataset.tone = !data.reportedAt ? 'muted' : data.stale ? 'warn' : 'ok';
+      byId('reported').textContent = data.reportedAt ? '上报于 ' + timeFormat.format(data.reportedAt) : '';
+      byId('poll-state').textContent = resultText[data.result] || '';
+      const hotspot = data.access === 'hotspot';
+      byId('token-form').hidden = !hotspot;
+      byId('hotspot-token').hidden = hotspot;
+      byId('wifi-form').hidden = !hotspot;
+      byId('hotspot-wifi').hidden = hotspot;
+      const wifi = data.wifi || {};
+      wifiConfigured = Boolean(wifi.ssid);
+      byId('wifi-state').textContent = wifiText[wifi.connection] || 'Wi‑Fi 状态未知';
+      byId('wifi-state').dataset.tone = wifi.ip ? 'ok' : wifi.reason ? 'warn' : 'muted';
+      byId('wifi-ssid').textContent = wifi.ssid ? wifi.ssid + (wifi.saved ? ' · 已保存' : '') : '未连接路由器';
+      byId('wifi-address').hidden = !wifi.ip;
+      if (wifi.ip) {
+        const address = 'http://' + wifi.ip + '/';
+        byId('wifi-url').textContent = address;
+        byId('wifi-url').href = address;
+      }
+      byId('lan-credentials').hidden = !wifi.lanCode;
+      byId('lan-code').textContent = wifi.lanCode || '';
+      const readings = data.readings || {};
+      for (const [key, , unit] of fields) {
+        const value = readings[key];
+        let display = typeof value === 'number' ? numberFormat.format(value) + unit : value ?? '—';
+        if (key === 'chargeTime' && (Number.isFinite(readings.remainingHours) || Number.isFinite(readings.remainingMinutes))) {
+          display = (Number.isFinite(readings.remainingHours) ? readings.remainingHours + ' 小时 ' : '') +
+            (Number.isFinite(readings.remainingMinutes) ? readings.remainingMinutes + ' 分钟' : '');
+        }
+        metricValues.get(key).textContent = display;
+      }
+      renderControl(data);
+      renderBle(data);
+      updateButtons();
+    }
+
+    async function refreshBleDevices() {
+      if (devicesInProgress) return;
+      devicesInProgress = true;
+      try {
+        const response = await fetch('/api/ble/devices', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+        if (!response.ok) return;
+        const payload = await response.json();
+        bleDevices = Array.isArray(payload.devices) ? payload.devices : [];
+        renderBleDevices();
+      } catch {
+      } finally {
+        devicesInProgress = false;
+      }
+    }
+
+    function formatLogTime(item) {
+      const prefix = item.prevBoot ? '上次 ' : '';
+      if (item.at) return prefix + shortTimeFormat.format(item.at);
+      if (item.prevBoot) return '上次运行';
+      if (Number.isFinite(item.ageMs) && item.ageMs >= 0) {
+        const sec = Math.round(item.ageMs / 1000);
+        if (sec < 60) return sec + 's 前';
+        return Math.floor(sec / 60) + 'm' + (sec % 60) + 's 前';
+      }
+      return '—';
+    }
+
+    function filteredLogs() {
+      if (logFilter === 'err') return logEntries.filter(e => e.level === 'W' || e.level === 'E');
+      if (logFilter === 'ble') return logEntries.filter(e => e.tag === 'ble' || e.tag === 'auto');
+      if (logFilter === 'ctrl') return logEntries.filter(e => e.tag === 'ctrl' || e.tag === '4g');
+      return logEntries;
+    }
+
+    function renderLogs() {
+      const items = filteredLogs();
+      byId('logs-count').textContent = items.length + ' 条';
+      const list = byId('log-list');
+      list.textContent = '';
+      if (!items.length) {
+        const empty = document.createElement('p');
+        empty.className = 'label';
+        empty.textContent = '暂无匹配的日志记录。';
+        list.append(empty);
+        return;
+      }
+      for (const item of items) {
+        const row = document.createElement('div');
+        row.className = 'log-row';
+        row.dataset.level = item.level || 'I';
+        const time = document.createElement('span');
+        time.className = 'log-time';
+        time.textContent = formatLogTime(item);
+        const tag = document.createElement('span');
+        tag.className = 'log-tag';
+        tag.dataset.tag = item.tag || 'sys';
+        tag.textContent = logTagLabels[item.tag] || item.tag || '系统';
+        const msg = document.createElement('span');
+        msg.className = 'log-msg';
+        msg.textContent = item.msg || '';
+        row.append(time, tag, msg);
+        list.append(row);
+      }
+    }
+
+    function setLogFilter(next) {
+      logFilter = next;
+      byId('log-filter-all').dataset.active = next === 'all' ? 'true' : 'false';
+      byId('log-filter-err').dataset.active = next === 'err' ? 'true' : 'false';
+      byId('log-filter-ble').dataset.active = next === 'ble' ? 'true' : 'false';
+      byId('log-filter-ctrl').dataset.active = next === 'ctrl' ? 'true' : 'false';
+      renderLogs();
+    }
+
+    async function refreshLogs() {
+      if (logsInProgress) return;
+      logsInProgress = true;
+      try {
+        const response = await fetch('/api/logs', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error('http ' + response.status);
+        const payload = await response.json();
+        logEntries = Array.isArray(payload.entries) ? payload.entries : [];
+        if (byId('logs-result').textContent.startsWith('日志读取失败')) byId('logs-result').textContent = '';
+        renderLogs();
+      } catch {
+        byId('logs-result').textContent = '日志读取失败，请检查与开发板的连接并点击「刷新日志」。';
+      } finally {
+        logsInProgress = false;
+      }
+    }
+
+    async function copyLogs() {
+      const items = filteredLogs();
+      if (!items.length) {
+        byId('logs-result').textContent = '当前没有可复制的日志。';
+        return;
+      }
+      const lines = items.map(e => {
+        const t = e.at ? timeFormat.format(e.at) : formatLogTime(e);
+        return '[' + t + '] [' + (logTagLabels[e.tag] || e.tag) + '/' + (e.level || 'I') + '] ' + e.msg;
+      });
+      const text = lines.join('\n');
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const area = document.createElement('textarea');
+          area.value = text;
+          document.body.append(area);
+          area.select();
+          document.execCommand('copy');
+          area.remove();
+        }
+        byId('logs-result').textContent = '已复制 ' + items.length + ' 条日志到剪贴板。';
+      } catch {
+        byId('logs-result').textContent = '复制失败，请长按手动选择日志内容。';
+      }
+    }
+
+    async function update() {
+      if (updateInProgress || otaRebooting) return;
+      updateInProgress = true;
+      try {
+        const response = await fetch('/api/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error('status');
+        render(await response.json());
+      } catch {
+        byId('network').textContent = '连接中断';
+        byId('network').dataset.tone = 'warn';
+        refreshAvailable = false;
+        canControl = false;
+        otaTarget = '';
+        updateButtons();
+      } finally {
+        updateInProgress = false;
+      }
+    }
+
+    async function send(path, body, message, feedback = 'config-result') {
+      if (mutationInProgress) return false;
+      mutationInProgress = true;
+      updateButtons();
+      let ok = false;
+      try {
+        const response = await fetch(path, {
+          method: 'POST', headers: { 'X-QCBY-Local': '1', 'Content-Type': 'text/plain' },
+          body, signal: AbortSignal.timeout(5000)
+        });
+        if (!response.ok) {
+          const error = await response.json().catch(() => null);
+          if (!error || typeof error.error !== 'string') throw new Error('request');
+          byId(feedback).textContent = error.error;
+          setTimeout(update, 350);
+          return false;
+        }
+        byId(feedback).textContent = message;
+        if (path === '/api/token') byId('token').value = '';
+        if (path === '/api/wifi') byId('wifi-password').value = '';
+        ok = true;
+        setTimeout(update, 350);
+      } catch {
+        byId(feedback).textContent = '请求未提交，请检查输入和管理页连接。';
+      } finally {
+        mutationInProgress = false;
+        updateButtons();
+      }
+      return ok;
+    }
+
+    function bindBle(address, name) {
+      const message = address ? '设备绑定已保存。更换绑定设备后需重新开启自动化开关。' : '已解除设备绑定。';
+      return send('/api/ble/bind', JSON.stringify({ address, name }), message, 'ble-result');
+    }
+
+    async function submitControl(action) {
+      if (mutationInProgress || otaBusy || !canControl || (controlReceipt && Date.now() < controlReceipt.expires) ||
+          !window.confirm('确认' + actionLabels[action] + '？')) return;
+      mutationInProgress = true;
+      controlReceipt = { previousId: controlId, expires: Date.now() + 12000 };
+      byId('control-state').textContent = '正在提交';
+      byId('control-state').dataset.tone = 'muted';
+      byId('control-result').textContent = '正在向开发板提交' + actionLabels[action] + '请求。';
+      byId('control-channel').textContent = '';
+      updateButtons();
+      try {
+        const reply = await fetch('/api/control', {
+          method: 'POST', headers: { 'X-QCBY-Local': '1', 'Content-Type': 'text/plain' },
+          body: action, signal: AbortSignal.timeout(5000)
+        });
+        if (reply.status >= 400 && reply.status < 500) {
+          controlReceipt = null;
+          byId('control-state').textContent = '提交被拒绝';
+          byId('control-state').dataset.tone = 'warn';
+          byId('control-result').textContent = await reply.text() || '请检查控车通道状态。';
+          canControl = false;
+        } else if (!reply.ok) {
+          throw new Error('receipt');
+        }
+      } catch {
+        byId('control-state').textContent = '正在查询提交结果';
+        byId('control-result').textContent = '暂未收到开发板回执。';
+      } finally {
+        mutationInProgress = false;
+        updateButtons();
+        setTimeout(update, 250);
+      }
+    }
+
+    byId('unlock').addEventListener('click', () => submitControl('unlock'));
+    byId('lock').addEventListener('click', () => submitControl('lock'));
+
+    async function saveLegacy(path, body, uploading, message) {
+      if (mutationInProgress || (path === 'disconnect' ? !legacyConnected : legacyBusy)) return false;
+      mutationInProgress = true;
+      updateButtons();
+      const feedback = byId('legacy-result');
+      if (uploading) feedback.textContent = '正在上传和校验种子表…';
+      try {
+        const response = await fetch('/api/legacy/' + path, {
+          method: 'POST',
+          headers: { 'X-QCBY-Local': '1', 'Content-Type': uploading ? 'application/octet-stream' : 'text/plain' },
+          body, signal: AbortSignal.timeout(uploading ? 50000 : 5000)
+        });
+        const result = await response.json();
+        feedback.textContent = response.ok && result.ok ? message : (result.error || '请求失败，请检查管理页连接。');
+        await update();
+        return response.ok && result.ok;
+      } catch {
+        feedback.textContent = path === 'disconnect' ?
+          '未收到开发板回执，请刷新查看车机蓝牙状态。' : '未收到开发板回执，请核对当前设置和种子表状态。';
+        await update();
+        return false;
+      } finally {
+        mutationInProgress = false;
+        updateButtons();
+      }
+    }
+
+    byId('legacy-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const mac = byId('legacy-mac').value.trim().toUpperCase();
+      const uid = byId('legacy-uid').value.trim();
+      const pwd = byId('legacy-pwd').value.trim();
+      if ((mac && !/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(mac)) ||
+          (uid && !/^\d{11}$/.test(uid)) || (pwd && !/^[a-f0-9]{28}$/i.test(pwd))) {
+        byId('legacy-result').textContent = '请检查车机 MAC、11 位手机号和 28 位 hex 密码。';
+        return;
+      }
+      const fields = ['mode=' + byId('legacy-mode').value, 'car_addr_type=' + byId('legacy-addr-type').value];
+      fields.push('preconnect=' + (byId('legacy-preconnect').checked ? '1' : '0'));
+      if (mac) fields.push('car_mac=' + mac);
+      if (uid) fields.push('uid11=' + uid);
+      if (pwd) fields.push('pwd14=' + pwd);
+      if (await saveLegacy('config', fields.join('\n'), false, '老钥匙设置已保存。')) {
+        byId('legacy-mac').value = storedLegacyMac;
+        byId('legacy-uid').value = '';
+        byId('legacy-pwd').value = '';
+      }
+    });
+    byId('legacy-disconnect').addEventListener('click', () =>
+      saveLegacy('disconnect', '', false, '车机蓝牙已断开。'));
+    byId('legacy-seed-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const file = byId('legacy-file').files?.[0];
+      if (!file || file.size !== 262272) {
+        byId('legacy-result').textContent = '请选择 262,272 B 的 bydseed.bin 文件。';
+        return;
+      }
+      if (await saveLegacy('seed', file, true, '种子表已上传并通过校验。')) byId('legacy-file').value = '';
+    });
+    byId('legacy-clear-seed').addEventListener('click', () => {
+      if (window.confirm('确认清空种子表？')) return saveLegacy('clear', 'target=seed', false, '种子表已清空。');
+    });
+    byId('legacy-clear-creds').addEventListener('click', async () => {
+      if (window.confirm('确认清空老钥匙手机号和蓝牙密码？') &&
+          await saveLegacy('clear', 'target=creds', false, '老钥匙凭据已清空。')) {
+        byId('legacy-uid').value = '';
+        byId('legacy-pwd').value = '';
+      }
+    });
+    byId('ble-pair').addEventListener('click', () => {
+      const action = blePairing ? 'stop' : 'start';
+      const msg = action === 'start'
+        ? '已开启 2 分钟配对广播，请在手机系统蓝牙中搜索 ' + (bleKeyName || 'QCBY-Key') + ' 并配对。'
+        : '已关闭手机配对广播。';
+      send('/api/ble/pair', action, msg, 'ble-result');
+    });
+    byId('ble-scan').addEventListener('click', () => {
+      const action = bleScanning ? 'stop' : 'start';
+      const msg = action === 'start' ? '已开始扫描附近 BLE 广播（约 15 秒）。' : '已停止扫描。';
+      send('/api/ble/scan', action, msg, 'ble-result');
+    });
+    byId('ble-unbind').addEventListener('click', () => bindBle('', ''));
+    byId('ble-manual-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const address = byId('ble-manual-addr').value.trim().toUpperCase();
+      const name = byId('ble-manual-name').value.trim();
+      if (!/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(address)) {
+        byId('ble-result').textContent = '请输入正确的蓝牙 MAC 地址（如 AA:BB:CC:DD:EE:FF）。';
+        return;
+      }
+      if (await bindBle(address, name)) {
+        byId('ble-manual-addr').value = '';
+        byId('ble-manual-name').value = '';
+      }
+    });
+    byId('auto-form').addEventListener('submit', event => {
+      event.preventDefault();
+      const autoUnlock = Boolean(byId('auto-unlock').checked);
+      const autoLock = Boolean(byId('auto-lock').checked);
+      const dryRun = Boolean(byId('auto-dry-run').checked);
+      const near = Number.parseInt(byId('auto-near').value, 10);
+      const far = Number.parseInt(byId('auto-far').value, 10);
+      const cooldown = Number.parseInt(byId('auto-cooldown').value, 10);
+      const signalTimeout = Number.parseInt(byId('auto-timeout').value, 10);
+      const nearSamples = Number.parseInt(byId('auto-near-samples').value, 10);
+      if ((autoUnlock || autoLock) && !bleBoundAddress) {
+        byId('auto-result').textContent = '请先在蓝牙设备区域绑定车辆。';
+        return;
+      }
+      if (!Number.isInteger(near) || !Number.isInteger(far) || near < -100 || near > -20 || far < -110 || far >= near) {
+        byId('auto-result').textContent = '靠近阈值须在 −100 到 −20 dBm，远离阈值须在 −110 dBm 以上且小于靠近阈值。';
+        return;
+      }
+      if (!Number.isInteger(cooldown) || cooldown < 5 || cooldown > 3600) {
+        byId('auto-result').textContent = '冷却时间须在 5 到 3600 秒之间。';
+        return;
+      }
+      if (!Number.isInteger(signalTimeout) || signalTimeout < 12 || signalTimeout > 300) {
+        byId('auto-result').textContent = '信号丢失重置时间须在 12 到 300 秒之间。';
+        return;
+      }
+      if (!Number.isInteger(nearSamples) || nearSamples < 1 || nearSamples > 3) {
+        byId('auto-result').textContent = '靠近解锁确认包数须在 1 到 3 之间。';
+        return;
+      }
+      const note = (autoUnlock || autoLock) && dryRun
+        ? '自动化设置已保存（当前为演练模式，仅记录不下发指令）。'
+        : '自动化设置已保存。';
+      send('/api/ble/config', JSON.stringify({ autoUnlock, autoLock, dryRun, near, far, cooldown, signalTimeout, nearSamples }), note, 'auto-result');
+    });
+    byId('token-form').addEventListener('submit', event => {
+      event.preventDefault();
+      send('/api/token', byId('token').value, '令牌已保存，正在等待网关验证。');
+    });
+    byId('clear').addEventListener('click', () => send('/api/token', '', '已提交清除令牌请求。'));
+    byId('refresh').addEventListener('click', () => send('/api/refresh', '', '刷新请求已提交。', 'poll-state'));
+    byId('wifi-form').addEventListener('submit', event => {
+      event.preventDefault();
+      const ssid = byId('wifi-name').value;
+      const password = byId('wifi-password').value;
+      if (new TextEncoder().encode(ssid).length > 32 || !/^[ -~]{8,63}$|^[0-9a-fA-F]{64}$/.test(password)) {
+        byId('wifi-result').textContent = '请检查 Wi‑Fi 名称和密码格式。';
+        return;
+      }
+      send('/api/wifi', JSON.stringify({ ssid, password }), '已提交。连接成功后上方会显示局域网地址。', 'wifi-result');
+    });
+    byId('forget').addEventListener('click', () => send('/api/wifi', '', '已提交忘记网络请求。', 'wifi-result'));
+    byId('wifi-radio-off').addEventListener('click', () => {
+      if (!window.confirm('确认关闭板载 Wi‑Fi？关闭后热点与管理页会断开，按一下开发板 BOOT 键即可重新开启。')) return;
+      send('/api/wifi/radio', 'off', '板载 Wi‑Fi 即将关闭，按开发板 BOOT 键可重新开启。', 'wifi-result');
+    });
+    byId('log-filter-all').addEventListener('click', () => setLogFilter('all'));
+    byId('log-filter-err').addEventListener('click', () => setLogFilter('err'));
+    byId('log-filter-ble').addEventListener('click', () => setLogFilter('ble'));
+    byId('log-filter-ctrl').addEventListener('click', () => setLogFilter('ctrl'));
+    byId('logs-refresh').addEventListener('click', () => {
+      byId('logs-result').textContent = '';
+      refreshLogs();
+    });
+    byId('logs-copy').addEventListener('click', copyLogs);
+    byId('logs-clear').addEventListener('click', async () => {
+      if (await send('/api/logs/clear', '', '日志已清空。', 'logs-result')) {
+        setTimeout(refreshLogs, 350);
+      }
+    });
+    function uploadFirmware(file, feedback) {
+      return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open('POST', '/api/system/ota');
+        request.setRequestHeader('X-QCBY-Local', '1');
+        request.setRequestHeader('Content-Type', 'application/octet-stream');
+        request.responseType = 'json';
+        request.timeout = 150000;
+        request.upload.onprogress = event => {
+          if (!event.lengthComputable) return;
+          feedback.textContent = event.loaded >= event.total ? '上传完成，正在校验固件…' :
+            '正在上传固件 ' + Math.floor(100 * event.loaded / event.total) + '%…';
+        };
+        request.onload = () => {
+          const result = request.response;
+          if (request.status === 200 && result?.ok && result.rebooting && result.target) {
+            resolve(result);
+          } else {
+            reject(new Error(result?.error || '升级请求失败，请检查管理页连接和登录状态。'));
+          }
+        };
+        request.onerror = request.ontimeout = () => {
+          reject(new Error('未收到开发板回执，请刷新页面确认当前分区后再试。'));
+        };
+        request.send(file);
+      });
+    }
+
+    byId('ota-upload').addEventListener('click', async () => {
+      if (mutationInProgress || otaBusy || !otaTarget) return;
+      const input = byId('ota-file');
+      const file = input.files?.[0];
+      const feedback = byId('ota-result');
+      if (!file || !/\.bin$/i.test(file.name) || file.size < 65536) {
+        feedback.textContent = '请选择至少 64 KB 的 .bin 应用固件文件。';
+        return;
+      }
+      if (!window.confirm('确认上传固件到 ' + otaTarget + ' 并重启？升级期间请勿断电。')) return;
+      mutationInProgress = true;
+      updateButtons();
+      feedback.textContent = '正在上传固件，请勿断电…';
+      try {
+        const result = await uploadFirmware(file, feedback);
+        otaRebooting = true;
+        input.value = '';
+        feedback.textContent = '固件上传校验成功，开发板正在重启切换至 ' + result.target + '，约 10 秒后刷新页面。';
+        setTimeout(() => window.location.reload(), 10000);
+      } catch (error) {
+        feedback.textContent = error.message;
+      } finally {
+        mutationInProgress = otaRebooting;
+        updateButtons();
+      }
+    });
+    update();
+    setInterval(() => {
+      update();
+      if (activeTab === 'logs') refreshLogs();
+    }, 2000);
+  </script>
+</body>
+</html>

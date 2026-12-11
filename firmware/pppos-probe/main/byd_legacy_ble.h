@@ -1,0 +1,54 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "ble_proximity.h"
+
+typedef enum {
+    BYD_BLE_FIRST,
+    BYD_BLE_ONLY,
+    BYD_CLOUD_ONLY,
+} byd_legacy_mode_t;
+
+typedef enum {
+    BLE_CTRL_OK,
+    BLE_CTRL_FAIL_BEFORE_TX,
+    BLE_CTRL_TX_NO_ACK,
+    BLE_CTRL_REJECTED,
+    BLE_CTRL_AUTH_REJECTED,
+    BLE_CTRL_CANCELLED,
+} byd_ble_result_t;
+
+#define BYD_CMD_UNLOCK 0x05
+#define BYD_CMD_LOCK 0x07
+
+typedef struct {
+    const char *stage;
+    const char *last_channel;
+    const char *last_error;
+    int64_t last_ms;
+    bool busy;
+    bool connected, authenticated, preconn_hit, cached;
+} byd_legacy_progress_t;
+
+static inline bool byd_legacy_may_fallback(byd_legacy_mode_t mode, byd_ble_result_t result)
+{
+    return mode == BYD_BLE_FIRST && result == BLE_CTRL_FAIL_BEFORE_TX;
+}
+
+void byd_legacy_ble_init(void);
+void byd_legacy_ble_host_ready(void);
+void byd_legacy_ble_host_reset(void);
+struct ble_gap_disc_desc;
+void byd_legacy_ble_advertisement(const struct ble_gap_disc_desc *disc);
+void byd_legacy_phone_seen(uint32_t session);
+void byd_legacy_phone_lost(void);
+void byd_legacy_disconnect(void);
+bool byd_legacy_pause_preconnect(void);
+void byd_legacy_preconnect_wake(void);
+bool byd_legacy_begin_settings(void);
+void byd_legacy_end_settings(void);
+void byd_legacy_get_progress(byd_legacy_progress_t *out);
+void byd_legacy_note_channel(const char *channel);
+byd_ble_result_t byd_legacy_execute(uint8_t cmd, const ble_auto_request_t *automatic, const char *action,
+                                    const char **reason, uint8_t *reject_code);
