@@ -5,6 +5,9 @@
 #include "esp_netif.h"
 #include "ble_proximity.h"
 
+#define VEHICLE_MODEM_DISABLED_REASON "modem_disabled"
+#define VEHICLE_MODEM_DISABLED_MESSAGE "当前为纯蓝牙固件，未启用 4G 兜底"
+
 typedef struct {
     char id[37];
     const char *action;

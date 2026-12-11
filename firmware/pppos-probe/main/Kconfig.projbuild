@@ -1,8 +1,19 @@
 menu "QCBY board application"
 
+    config QCBY_ENABLE_4G_MODEM
+        bool "Enable ML307A 4G PPPoS modem and cellular fallback"
+        default y
+
     config QCBY_VEHICLE_STATUS
-        bool "Poll vehicle status using a token supplied over USB"
+        bool "Poll vehicle status using a token supplied over USB" if QCBY_ENABLE_4G_MODEM
+        default y if !QCBY_ENABLE_4G_MODEM
         default n
+
+    config QCBY_BOOT_BUTTON_GPIO
+        int "BOOT button GPIO for Wi-Fi radio toggle"
+        default 9 if IDF_TARGET_ESP32C3
+        default 0 if IDF_TARGET_ESP32S3
+        default 0
 
     config QCBY_GATEWAY_URL
         string "Gateway HTTPS base URL"

@@ -110,11 +110,17 @@ void byd_legacy_store_init(void)
     nvs_handle_t nvs;
     preconnect = true;
     gatt_suspect = false;
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+    const stored_config_t defaults = { .mode = BYD_BLE_FIRST };
+#else
+    const stored_config_t defaults = { .mode = BYD_BLE_ONLY };
+#endif
+    config = defaults;
     if (nvs_open("qcby_byd", NVS_READONLY, &nvs) == ESP_OK) {
         size_t size = sizeof(config);
         if (nvs_get_blob(nvs, "config_v1", &config, &size) != ESP_OK || size != sizeof(config) ||
                 config.mode > BYD_CLOUD_ONLY || config.car_addr_type > 1 || config.has_pwd > 1) {
-            memset(&config, 0, sizeof(config));
+            config = defaults;
         }
         size = sizeof(gatt_cache);
         if (nvs_get_blob(nvs, GATT_CACHE_KEY, &gatt_cache, &size) != ESP_OK ||

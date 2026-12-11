@@ -207,7 +207,7 @@
         <p class="note" id="control-channel"></p>
       </section>
 
-      <section class="panel" aria-labelledby="vehicle-heading">
+      <section class="panel" id="vehicle-overview" aria-labelledby="vehicle-heading">
         <div class="bar">
           <div>
             <h2 id="vehicle-heading">车辆概览</h2>
@@ -344,9 +344,9 @@
             <div>
               <label class="field-label" for="legacy-mode">控车策略</label>
               <select id="legacy-mode">
-                <option value="ble_first">蓝牙优先 + 4G 兜底</option>
+                <option id="legacy-mode-ble-first" value="ble_first">蓝牙优先 + 4G 兜底</option>
                 <option value="ble_only">仅蓝牙</option>
-                <option value="cloud_only">仅 4G</option>
+                <option id="legacy-mode-cloud-only" value="cloud_only">仅 4G</option>
               </select>
             </div>
             <div>
@@ -427,10 +427,11 @@
         <div class="bar">
           <div>
             <h2 id="gateway-heading">网关设置</h2>
-            <p class="label">网关地址由固件构建配置设置。</p>
+            <p id="gateway-endpoint" class="label">网关地址由固件构建配置设置。</p>
           </div>
           <span class="pill" id="token-state" data-tone="muted">令牌未设置</span>
         </div>
+        <p class="note" id="no-modem" hidden>当前为纯蓝牙固件（无 4G 模组）</p>
         <p class="note" id="hotspot-token" hidden>连接开发板热点（192.168.4.1）后可修改网关令牌。</p>
         <form id="token-form" action="/" method="post" hidden>
           <label class="field-label" for="token">访问令牌</label>
@@ -545,7 +546,7 @@
     }
     const networkText = {
       waiting_token: '等待令牌', registering: '4G 注册中', dialing: '4G 拨号中',
-      syncing_clock: '校时中', online: '4G 已连接', reconnecting: '4G 重连中', stopped: '已停止'
+      syncing_clock: '校时中', online: '4G 已连接', reconnecting: '4G 重连中', stopped: '已停止', disabled: '纯蓝牙模式'
     };
     const resultText = {
       idle: '', refreshing: '正在向网关读取车况…', fresh: '刷新完成',
@@ -710,7 +711,7 @@
       byId('running-partition').dataset.tone = firmware.partition ? 'ok' : 'muted';
     }
 
-    function renderLegacy(legacy) {
+    function renderLegacy(legacy, has4g) {
       const mode = legacy.mode || 'ble_first';
       legacyBusy = Boolean(legacy.busy);
       legacyConnected = Boolean(legacy.connected);
@@ -720,7 +721,8 @@
       const preconnecting = !legacyBusy &&
         ['scan_connect', 'discover', 'subscribe', 'wake', 'version', 'ka', 'auth'].includes(legacy.stage);
       const status = legacyBusy ? (legacyStages[legacy.stage] || '执行中') :
-        mode === 'cloud_only' ? '仅 4G' : !legacy.ready ? '未配置' : preconnecting ? '预连中' :
+        mode === 'cloud_only' ? (has4g ? '仅 4G' : '请保存仅蓝牙策略') :
+        !legacy.ready ? '未配置' : preconnecting ? '预连中' :
         legacy.authenticated && legacy.stage === 'ready' ? '已预连就绪' :
         '已就绪';
       const tone = legacyBusy || preconnecting ? 'warn' : mode !== 'cloud_only' && legacy.ready ? 'ok' : 'muted';
@@ -728,28 +730,33 @@
       byId('quick-legacy').dataset.tone = tone;
       byId('legacy-state').textContent = status;
       byId('legacy-state').dataset.tone = tone;
-      byId('control-policy').textContent = legacyModes[mode] || legacyModes.ble_first;
+      byId('control-policy').textContent = has4g ? (legacyModes[mode] || legacyModes.ble_first) : legacyModes.ble_only;
       byId('legacy-seed-state').textContent = legacyHasSeed ?
         '种子表已就绪 · ' + numberFormat.format(legacy.seedSize) + ' B' : '尚未载入种子表';
       byId('legacy-creds').textContent = '手机号' + (legacy.hasUid ? '已保存' : '未配置') +
         ' · 蓝牙密码' + (legacy.hasPwd ? '已保存' : '未配置');
       const addrType = String(legacy.carAddrType || 0);
       const preconnect = legacy.preconnect !== false;
-      const configKey = [mode, storedLegacyMac, addrType, preconnect].join('|');
+      const modeSelect = byId('legacy-mode');
+      for (const id of ['legacy-mode-ble-first', 'legacy-mode-cloud-only']) {
+        const option = byId(id);
+        option.hidden = option.disabled = !has4g;
+      }
+      const configKey = [has4g, mode, storedLegacyMac, addrType, preconnect].join('|');
       if (configKey !== lastLegacyConfigKey) {
         lastLegacyConfigKey = configKey;
-        byId('legacy-mode').value = mode;
+        modeSelect.value = has4g ? mode : 'ble_only';
         byId('legacy-mac').value = storedLegacyMac;
         byId('legacy-addr-type').value = addrType;
         byId('legacy-preconnect').checked = preconnect;
       }
     }
 
-    function renderControl(data) {
+    function renderControl(data, has4g) {
       const control = data.control || { state: 'idle' };
       const legacy = data.legacy || {};
-      renderLegacy(legacy);
-      const cloudReady = data.network === 'online' && configured && data.result !== 'auth_rejected';
+      renderLegacy(legacy, has4g);
+      const cloudReady = has4g && data.network === 'online' && configured && data.result !== 'auth_rejected';
       const bleReady = legacy.ready && legacy.mode !== 'cloud_only';
       canControl = !control.pending && !legacyBusy && (bleReady || (legacy.mode !== 'ble_only' && cloudReady));
       controlId = control.id || '';
@@ -770,6 +777,7 @@
       let detail = controlReasons[control.reason] || '';
       if (action && control.state === 'confirmed') detail = '车辆已确认' + action + '。';
       if (action && control.pending) detail = action + '请求正在处理。';
+      if (control.message) detail = detail ? detail + ' ' + control.message : control.message;
       if (action && !detail) detail = action + ' · ' + (controlStates[control.state] || '状态未知');
       if (Number.isInteger(control.rejectCode)) {
         detail += '（拒绝码 0x' + control.rejectCode.toString(16).toUpperCase().padStart(2, '0') + '）';
@@ -971,7 +979,8 @@
     }
 
     function render(data) {
-      configured = data.tokenConfigured;
+      const has4g = data.system?.has4g !== false;
+      configured = has4g && data.tokenConfigured;
       refreshAvailable = configured && data.result !== 'auth_rejected' && data.result !== 'refreshing' &&
         data.network !== 'stopped';
       byId('network').textContent = networkText[data.network] || '网络状态未知';
@@ -985,8 +994,12 @@
       byId('reported').textContent = data.reportedAt ? '上报于 ' + timeFormat.format(data.reportedAt) : '';
       byId('poll-state').textContent = resultText[data.result] || '';
       const hotspot = data.access === 'hotspot';
-      byId('token-form').hidden = !hotspot;
-      byId('hotspot-token').hidden = hotspot;
+      byId('vehicle-overview').hidden = !has4g;
+      byId('gateway-endpoint').hidden = !has4g;
+      byId('no-modem').hidden = has4g;
+      byId('token-state').hidden = !has4g;
+      byId('token-form').hidden = !has4g || !hotspot;
+      byId('hotspot-token').hidden = !has4g || hotspot;
       byId('wifi-form').hidden = !hotspot;
       byId('hotspot-wifi').hidden = hotspot;
       const wifi = data.wifi || {};
@@ -1012,7 +1025,7 @@
         }
         metricValues.get(key).textContent = display;
       }
-      renderControl(data);
+      renderControl(data, has4g);
       renderBle(data);
       updateButtons();
     }

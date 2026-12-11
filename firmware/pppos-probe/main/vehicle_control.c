@@ -17,17 +17,20 @@
 #include "vehicle_control.h"
 #include "vehicle_status.h"
 
+static TaskHandle_t executor;
+
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 #define COMMANDS_URL GATEWAY_URL "/v1/commands"
 #define POLL_INTERVAL_US INT64_C(2000000)
 #define COMMAND_DEADLINE_US INT64_C(90000000)
 
-static TaskHandle_t executor;
 static SemaphoreHandle_t cloud_mutex;
 static struct {
     vehicle_command_t command;
     const char *channel;
     bool online, pending;
 } handoff;
+#endif
 
 typedef struct {
     const char *action;
@@ -88,6 +91,7 @@ static void report_result(const vehicle_command_t *command, const char *channel,
     local_admin_control_update(state, reason, false);
 }
 
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 static bool queue_cloud(const vehicle_command_t *command, const char *channel)
 {
     xSemaphoreTake(cloud_mutex, portMAX_DELAY);
@@ -101,6 +105,7 @@ static bool queue_cloud(const vehicle_command_t *command, const char *channel)
     if (queued) local_admin_wake_work();
     return queued;
 }
+#endif
 
 static void route(const vehicle_command_t *command)
 {
@@ -148,17 +153,18 @@ static void route(const vehicle_command_t *command)
             report_result(command, channel, "not_sent", reason);
             return;
         case BLE_CTRL_FAIL_BEFORE_TX:
-            if (!byd_legacy_may_fallback(legacy.mode, result)) {
-                report_result(command, channel, "not_sent", reason);
-                return;
-            }
-            break;
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+            if (byd_legacy_may_fallback(legacy.mode, result)) break;
+#endif
+            report_result(command, channel, "not_sent", reason);
+            return;
         }
     } else if (legacy.mode == BYD_BLE_ONLY) {
         report_result(command, "", "not_sent", "ble_not_ready");
         return;
     }
 
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     const char *cloud_error = local_admin_cloud_error(command->token_revision);
     if (cloud_error) {
         report_result(command, channel, "not_sent", attempt_ble ? reason : cloud_error);
@@ -173,6 +179,9 @@ static void route(const vehicle_command_t *command)
     }
     const char *next = legacy.mode == BYD_CLOUD_ONLY ? "cloud" : "cloud_fallback";
     if (!queue_cloud(command, next)) report_result(command, channel, "not_sent", "device_offline");
+#else
+    report_result(command, channel, "not_sent", VEHICLE_MODEM_DISABLED_REASON);
+#endif
 }
 
 static void control_worker(void *arg)
@@ -187,8 +196,10 @@ static void control_worker(void *arg)
 
 void vehicle_control_start(void)
 {
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     cloud_mutex = xSemaphoreCreateMutex();
     configASSERT(cloud_mutex);
+#endif
     ESP_ERROR_CHECK(xTaskCreate(control_worker, "vehicle_ctrl", 4096, NULL, 4, &executor) == pdPASS ?
                     ESP_OK : ESP_ERR_NO_MEM);
     vehicle_control_wake();
@@ -199,6 +210,7 @@ void vehicle_control_wake(void)
     if (executor) xTaskNotifyGive(executor);
 }
 
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 // HTTPS client, token changes and receipt polling remain on the PPP task.
 static struct {
     vehicle_command_t command;
@@ -389,4 +401,5 @@ bool vehicle_control_service(esp_netif_t *ppp)
     }
     return tracking.active;
 }
+#endif
 #endif

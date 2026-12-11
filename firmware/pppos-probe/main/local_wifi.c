@@ -23,7 +23,14 @@
 #include "lwip/inet.h"
 #include "nvs_flash.h"
 
-#define BOOT_BUTTON_GPIO GPIO_NUM_9
+#ifndef CONFIG_QCBY_BOOT_BUTTON_GPIO
+#if CONFIG_IDF_TARGET_ESP32S3
+#define CONFIG_QCBY_BOOT_BUTTON_GPIO GPIO_NUM_0
+#else
+#define CONFIG_QCBY_BOOT_BUTTON_GPIO GPIO_NUM_9
+#endif
+#endif
+#define BOOT_BUTTON_GPIO ((gpio_num_t)CONFIG_QCBY_BOOT_BUTTON_GPIO)
 
 static const char *const TAG = "local_wifi";
 static SemaphoreHandle_t mutex;
@@ -546,6 +553,7 @@ void local_wifi_start(void)
                     ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI(TAG, "HOTSPOT_READY ssid=%s password=%s", (const char *)config.ap.ssid, (const char *)config.ap.password);
     ESP_LOGI(TAG, "LAN_ACCESS user=admin password=%s", lan_code);
-    ESP_LOGI(TAG, "BOOT_BTN_READY gpio=%d wifi_on=%d", (int)BOOT_BUTTON_GPIO, desired_radio ? 1 : 0);
+    ESP_LOGI(TAG, "BOOT_BTN_READY chip=%s gpio=%d wifi_on=%d",
+             CONFIG_IDF_TARGET, (int)BOOT_BUTTON_GPIO, desired_radio ? 1 : 0);
 }
 #endif

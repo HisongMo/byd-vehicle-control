@@ -2,3 +2,6 @@
 /sdkconfig
 /sdkconfig.old
 /sdkconfig.status
+/sdkconfig.ble-c3
+/sdkconfig.ble-s3
+!/sdkconfig.bleonly.defaults

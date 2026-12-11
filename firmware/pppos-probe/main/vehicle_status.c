@@ -23,6 +23,17 @@
 #include "nvs_flash.h"
 #include "vehicle_status.h"
 
+void vehicle_console_init(void)
+{
+    usb_serial_jtag_driver_config_t config = {
+        .tx_buffer_size = 1024,
+        .rx_buffer_size = 128,
+    };
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));
+    usb_serial_jtag_vfs_use_driver();
+}
+
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 #define TOKEN_SIZE ADMIN_TOKEN_LENGTH
 #define BODY_SIZE 4096
 #define MIN_REPORTED_AT_MS INT64_C(946684800000)
@@ -56,16 +67,6 @@ static const metric_t metrics[] = {
     { "remainingHours", NULL, INFINITY },
     { "remainingMinutes", NULL, 59 },
 };
-
-void vehicle_console_init(void)
-{
-    usb_serial_jtag_driver_config_t config = {
-        .tx_buffer_size = 1024,
-        .rx_buffer_size = 128,
-    };
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));
-    usb_serial_jtag_vfs_use_driver();
-}
 
 static void persist_token(const char *token)
 {
@@ -430,4 +431,5 @@ vehicle_poll_result_t vehicle_poll(esp_netif_t *ppp)
                   elapsed_ms);
     return res;
 }
+#endif
 #endif

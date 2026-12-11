@@ -1,11 +1,11 @@
 # 车控助手（比亚迪无感控车套件）
 
-本仓库包含 Android 客户端、ESP32-C3 + ML307A 车载固件和自托管 Java 网关。Android App 可以直连比亚迪车云。车载固件优先经老钥匙 BLE 直连车机，并可在符合条件时通过 4G 和网关兜底。
+本仓库包含 Android 客户端、ESP32-C3 / ESP32-S3 车载固件和自托管 Java 网关。Android App 可以直连比亚迪车云。车载固件优先经老钥匙 BLE 直连车机，并可在符合条件时通过 4G 和网关兜底。
 
 | 目录 | 功能 |
 | --- | --- |
 | `app/` | Android 8.0+ 原生客户端。支持登录、选车、查看车况、门窗提醒、手动云控和手机端 BLE 靠近解锁／远离锁车。 |
-| `firmware/pppos-probe/` | ESP32-C3 + ML307A 固件。支持老钥匙 BLE、远距预连、靠近解锁／远离锁车、4G PPP 兜底、BOOT 键 Wi-Fi 开关和双槽网页 OTA。 |
+| `firmware/pppos-probe/` | 支持 ESP32-C3 + ML307A 完整版和 C3 / S3 裸板纯蓝牙版。提供老钥匙 BLE、远距预连、靠近解锁／远离锁车、BOOT 键 Wi-Fi 开关和双槽网页 OTA。 |
 | `gateway/` | Java 17 自托管网关。通过 HTTPS 接收开发板的查询与控车请求，并转发到比亚迪车云。 |
 
 **仓库说明**。完整构建版包含协议静态表、`wbsk.properties`、ARM 原生 `libwbsk_crypto_tool.so` 和通用 `bydseed.bin`，仅供个人学习研究与自用。请在各客户端的运行环境中配置自己的账号、车辆、网关令牌和 Wi-Fi 凭据。
@@ -29,19 +29,33 @@ powershell -ExecutionPolicy Bypass -File .\build-apk.ps1 -JavaHome $env:JAVA_HOM
 
 将 `JAVA_HOME` 指向 JDK 17，或在 `-JavaHome` 中填写实际安装目录。SDK 位于其他位置时可传 `-AndroidSdk`。产物为 `app/build/outputs/apk/debug/vehicle-control.apk`，签名使用构建时生成的调试密钥。覆盖安装需要沿用同一签名密钥。
 
-## ESP32-C3 + ML307A 固件
+## ESP32-C3 / ESP32-S3 固件
 
-开发板可与手机通过系统蓝牙配对，并识别已配对手机的随机地址。检测到绑定设备的远距信号时，固件预连并鉴权车机。靠近触发时可复用连接。默认走 BLE 优先和 4G 兜底，也可选择仅 BLE 或仅 4G。当 BLE 指令已发出但结果未知时，固件结束本次操作。BOOT 键（GPIO9）切换板载 Wi-Fi。网页 OTA 写入备用应用槽，保留 NVS 和种子表。
+开发板可与手机通过系统蓝牙配对，并识别已配对手机的随机地址。检测到绑定设备的远距信号时，固件预连并鉴权车机。靠近触发时可复用连接。ESP32-C3 + ML307A 完整版默认走 BLE 优先和 4G 兜底。C3 / S3 裸板纯蓝牙版支持 BLE 直连、App 老钥匙配网、Wi-Fi 管理和网页 OTA。当 BLE 指令已发出但结果未知时，固件结束本次操作。BOOT 键切换板载 Wi-Fi（C3 默认 GPIO9，S3 默认 GPIO0）。网页 OTA 写入备用应用槽，保留 NVS 和种子表。
 
 ### 构建固件
 
 在已激活的 ESP-IDF 5.5.6 环境中，从仓库根目录运行。
 
+**ESP32-C3 + ML307A 完整版（蓝牙优先 + 4G 兜底，BOOT=GPIO9）**
+
 ```sh
 idf.py -C firmware/pppos-probe -B build/vehicle-status -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.status -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults" build
 ```
 
-输出为 `build/vehicle-status/qcby-pppos-probe.bin`。4G 车况查询和控车需要自托管网关。通过同一构建命令的 `menuconfig` 目标，在「QCBY board application → Gateway HTTPS base URL」填入自己的 HTTPS 入口，再运行 `build`。板端令牌从管理页配置。接线、构建配置和 OTA 操作见固件文档。[固件 README](firmware/pppos-probe/README.md)
+**纯 ESP32-C3（无 4G 裸板，Flash ≥ 4 MB，BOOT=GPIO9）**
+
+```sh
+idf.py -C firmware/pppos-probe -B build/vehicle-ble-c3 -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.ble-c3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
+```
+
+**纯 ESP32-S3（无 4G 裸板，Flash ≥ 4 MB，BOOT=GPIO0）**
+
+```sh
+idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D SDKCONFIG=sdkconfig.ble-s3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
+```
+
+各构建的 `-B` 目录包含应用镜像 `qcby-pppos-probe.bin`。完整版的 4G 车况查询和控车需要自托管网关。通过同一构建命令的 `menuconfig` 目标，在「QCBY board application → Gateway HTTPS base URL」填入自己的 HTTPS 入口，再运行 `build`。板端令牌从管理页配置。接线、构建配置和 OTA 操作见固件文档。[固件 README](firmware/pppos-probe/README.md)
 
 ## 自托管 Gateway
 

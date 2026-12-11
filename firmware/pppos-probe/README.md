@@ -1,21 +1,23 @@
-# ESP32-C3 + ML307A 车载控车固件
+# ESP32-C3 / ESP32-S3 车载控车固件
 
-开发板通过比亚迪老钥匙 BLE 直连或 4G 网关执行解锁、锁车。手机可通过系统蓝牙配对提供靠近和远离信号，管理页可通过开发板热点或局域网访问。
+开发板通过比亚迪老钥匙 BLE 直连执行解锁、锁车。ESP32-C3 + ML307A 完整版还支持 4G 网关兜底。手机可通过系统蓝牙配对提供靠近和远离信号，管理页可通过开发板热点或局域网访问。
 
 ## 硬件与管理页
 
-- ESP32-C3 的 UART1 连接 ML307A，TX 为 GPIO3，RX 为 GPIO4，模组使能为 GPIO5。板载 Type-C 提供 USB Serial/JTAG，控制台速率为 115200。
+- 完整版使用 ESP32-C3 的 UART1 连接 ML307A，TX 为 GPIO3，RX 为 GPIO4，模组使能为 GPIO5。纯蓝牙版支持 Flash ≥ 4 MB 的 ESP32-C3 或 ESP32-S3 裸板。三种构建均使用 USB Serial/JTAG 控制台，速率为 115200。
 - 连接开发板加密热点后访问 `http://192.168.4.1/`。在「设置」配置 2.4 GHz 路由器 Wi-Fi。入网后可通过 `http://<board-ip>/` 访问管理页，串口 `LAN_READY` 记录当前地址。
 - 局域网使用 HTTP Basic 鉴权，用户名为 `admin`，独立口令从已连接的热点管理页查看。网关令牌和路由器凭据通过热点入口配置。车况与 4G 控车请求走 ML307A 的 PPP 链路。
-- 管理页分「总览」「蓝牙」「日志」「设置」四页。BOOT 键（GPIO9）可开关板载 Wi-Fi，驱动切换成功后保存开关状态。关闭 Wi-Fi 时热点和局域网入口随之关闭。
+- 管理页分「总览」「蓝牙」「日志」「设置」四页。BOOT 键可开关板载 Wi-Fi（C3 默认 GPIO9，S3 默认 GPIO0），驱动切换成功后保存开关状态。关闭 Wi-Fi 时热点和局域网入口随之关闭。
 
 ## 老钥匙 BLE 与 4G 控车
 
 | 管理页模式 | 行为 |
 | --- | --- |
-| 蓝牙优先 + 4G 兜底（`ble_first`，默认） | 老钥匙配置就绪时先尝试 BLE。配置未就绪或确定控车帧尚未发出且允许兜底时，可在网关就绪后走 4G。 |
-| 仅蓝牙（`ble_only`） | 只通过老钥匙 BLE 控车，配置就绪时在无 4G 的环境也可解锁、锁车。 |
+| 蓝牙优先 + 4G 兜底（`ble_first`，完整版默认） | 老钥匙配置就绪时先尝试 BLE。配置未就绪或确定控车帧尚未发出且允许兜底时，可在网关就绪后走 4G。 |
+| 仅蓝牙（`ble_only`，纯蓝牙版默认） | 只通过老钥匙 BLE 控车，配置就绪时在无 4G 的环境也可解锁、锁车。 |
 | 仅 4G（`cloud_only`） | 通过网关控车，停用车机预连。 |
+
+纯蓝牙版支持 App 老钥匙配网、Wi-Fi 管理、手机 BLE 配对和网页 OTA。已有的老钥匙配置保存在 NVS 中。若之前选择了「仅 4G」，可在管理页保存「仅蓝牙」以启用直连。状态接口的 `system.has4g` 和 `system.chip` 分别表示 4G 编译能力和芯片目标。
 
 方案 B 默认开启预连。收到已绑定设备的远距信号后，开发板提前连接车机并完成鉴权。靠近触发时复用进行中的握手或已鉴权连接。GATT 句柄缓存持久化，符合条件时可跳过重复的服务发现。手机和车机可以各占一个 NimBLE 连接槽。
 
@@ -85,15 +87,31 @@
 
 ### 本地串口命令
 
-车况模式下，`WAIT_TOKEN` 表示可输入设备令牌并回车。车况会话中，`p` 触发刷新，`d` 临时隔离 PPP 流量以观察自动重拨，`q` 停止车况读取并清除令牌，`w` 切换板载 Wi-Fi。
+带 4G 的车况模式下，`WAIT_TOKEN` 表示可输入设备令牌并回车。车况会话中，`p` 触发刷新，`d` 临时隔离 PPP 流量以观察自动重拨，`q` 停止车况读取并清除令牌，`w` 切换板载 Wi-Fi。
 
 ## 构建
 
-使用 ESP-IDF 5.5.6 并先激活其构建环境。从仓库根目录生成完整车况、控车和管理页固件，产物位于 `build/vehicle-status/qcby-pppos-probe.bin`。
+使用 ESP-IDF 5.5.6 并先激活构建环境。以下命令均从仓库根目录运行。
+
+**ESP32-C3 + ML307A 完整版（蓝牙优先 + 4G 兜底，BOOT=GPIO9）**
 
 ```sh
 idf.py -C firmware/pppos-probe -B build/vehicle-status -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.status -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults" build
 ```
+
+**纯 ESP32-C3（无 4G 裸板，Flash ≥ 4 MB，BOOT=GPIO9）**
+
+```sh
+idf.py -C firmware/pppos-probe -B build/vehicle-ble-c3 -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.ble-c3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
+```
+
+**纯 ESP32-S3（无 4G 裸板，Flash ≥ 4 MB，BOOT=GPIO0）**
+
+```sh
+idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D SDKCONFIG=sdkconfig.ble-s3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
+```
+
+每种构建使用独立的 `SDKCONFIG` 和输出目录。应用镜像 `qcby-pppos-probe.bin` 位于对应的 `-B` 目录，可用于同芯片目标的网页 OTA。纯蓝牙版最后加载 `sdkconfig.bleonly.defaults`，关闭 ML307A 与 LWIP PPP。ESP-IDF 5.5.6 的 C3 和 S3 控制器共用 BLE 发射功率配置，均接受 `CONFIG_BT_CTRL_DFT_TX_POWER_LEVEL_P18=y`。
 
 首次构建会从 `sdkconfig.defaults` 和 `sdkconfig.status.defaults` 生成本地 `sdkconfig.status`。自托管 4G 网关时，将命令末尾的 `build` 改为 `menuconfig`，在「QCBY board application → Gateway HTTPS base URL」设置自己的 HTTPS 入口。路径可以包含代理前缀，末尾省略斜杠，然后保存配置并重新构建。公网 HTTPS 证书需通过固件证书包验证。修改默认配置前可备份本地设置。需要重新应用默认值时，删除本地生成的 `sdkconfig.status`，再构建并重新设置网关地址。
 

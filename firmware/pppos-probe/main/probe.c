@@ -1,3 +1,13 @@
+#include "sdkconfig.h"
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "local_ota.h"
+
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -7,25 +17,25 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_crt_bundle.h"
-#include "esp_event.h"
 #include "esp_http_client.h"
-#include "esp_log.h"
-#include "esp_netif.h"
 #include "esp_netif_ppp.h"
 #include "esp_netif_sntp.h"
-#include "esp_ota_ops.h"
-#include "local_ota.h"
-#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
+#endif
+
 #include "ble_proximity.h"
 #include "event_log.h"
 #include "local_admin.h"
 #include "local_wifi.h"
 #include "vehicle_status.h"
 
+static const char *const TAG = "pppos_probe";
+
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+#define STARTUP_FORMAT "启动完成 (分区 %s, %s)"
 #define MODEM_UART UART_NUM_1
 #define MODEM_TX GPIO_NUM_3
 #define MODEM_RX GPIO_NUM_4
@@ -36,7 +46,6 @@
 #define PPP_DEAD BIT2
 #define PPP_TEST_DROP BIT3
 
-static const char *const TAG = "pppos_probe";
 #if !CONFIG_QCBY_VEHICLE_STATUS
 static const char *const HEALTH_URL = GATEWAY_URL "/healthz";
 #endif
@@ -217,8 +226,6 @@ static void ppp_status(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 static void init_ppp(ppp_link_t *link)
 {
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
     link->events = xEventGroupCreate();
     link->owner = xTaskGetCurrentTaskHandle();
     configASSERT(link->events);
@@ -468,6 +475,9 @@ static bool check_gateway(void)
     return false;
 }
 #endif
+#else
+#define STARTUP_FORMAT "启动完成 (分区 %s, 纯蓝牙模式, %s)"
+#endif
 
 static const char *reset_reason_label(esp_reset_reason_t reason)
 {
@@ -487,22 +497,36 @@ static const char *reset_reason_label(esp_reset_reason_t reason)
 
 void app_main(void)
 {
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     ESP_LOGI(TAG, "PROBE_START ESP32-C3 + ML307A (USB console, cellular only)");
+#else
+    ESP_LOGI(TAG, "PROBE_START %s (BLE + Wi-Fi, no modem)", CONFIG_IDF_TARGET);
+#endif
 #if CONFIG_QCBY_VEHICLE_STATUS
     event_log_init();
     vehicle_console_init();
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     vehicle_parser_self_check();
+#endif
     ESP_ERROR_CHECK(ble_proximity_self_check() ? ESP_OK : ESP_ERR_INVALID_STATE);
     ESP_LOGI(TAG, "BLE_PROXIMITY_CHECKS_OK");
 #endif
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     static ppp_link_t link;
     init_ppp(&link);
+#endif
 #if CONFIG_QCBY_VEHICLE_STATUS
     local_admin_start();
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     vehicle_load_saved_token();
+#endif
     vehicle_control_start();
 #endif
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     init_modem();
+#endif
 
     const esp_partition_t *running = esp_ota_get_running_partition();
     const char *partition = running ? running->label : "unknown";
@@ -512,12 +536,15 @@ void app_main(void)
     if (err != ESP_OK && err != ESP_ERR_NOT_FOUND && err != ESP_FAIL) {
         ESP_LOGW(TAG, "Could not confirm running OTA image: %s", esp_err_to_name(err));
     }
-    ESP_LOGI(TAG, "启动完成 (分区 %s, %s)", partition, reason);
+    ESP_LOGI(TAG, STARTUP_FORMAT, partition, reason);
 #if CONFIG_QCBY_VEHICLE_STATUS
     bool abnormal = reset == ESP_RST_BROWNOUT || reset == ESP_RST_PANIC ||
                     reset == ESP_RST_INT_WDT || reset == ESP_RST_TASK_WDT || reset == ESP_RST_WDT;
-    event_log_add_critical("sys", abnormal ? 'W' : 'I', "启动完成 (分区 %s, %s)", partition, reason);
+    event_log_add_critical("sys", abnormal ? 'W' : 'I', STARTUP_FORMAT, partition, reason);
     local_ota_set_ready();
+#endif
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+#if CONFIG_QCBY_VEHICLE_STATUS
     run_vehicle_status(&link);
 #else
     bool success = wait_for_registration() && connect_ppp(&link) && sync_clock() && check_gateway();
@@ -529,5 +556,6 @@ void app_main(void)
     // Leave the modem powered down after the probe.
     ESP_ERROR_CHECK(gpio_set_level(MODEM_ENABLE, 0));
     ESP_LOGI(TAG, "PROBE_RESULT %s", success ? "PASS" : "FAIL");
+#endif
 #endif
 }

@@ -33,15 +33,19 @@
 #include "mbedtls/platform_util.h"
 #include "vehicle_status.h"
 
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 #define REFRESH_REQUESTED BIT0
 #define WORK_WAKEUP BIT1
+#endif
 
 extern const unsigned char admin_html_start[] asm("_binary_admin_html_start");
 
 static const char *const TAG = "local_admin";
 static SemaphoreHandle_t state_mutex;
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 static QueueHandle_t token_updates;
 static EventGroupHandle_t events;
+#endif
 static struct {
     const char *network;
     const char *result;
@@ -58,11 +62,17 @@ static struct {
     int command_rejection;
     bool command_pending, command_preconn_hit;
 } state = {
-    .network = "waiting_token", .result = "idle",
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+    .network = "waiting_token",
+#else
+    .network = "disabled",
+#endif
+    .result = "idle",
     .command = { .action = "", .source = "" },
     .command_state = "idle", .command_reason = "", .command_channel = "", .command_rejection = -1,
 };
 
+#if CONFIG_QCBY_ENABLE_4G_MODEM
 bool local_admin_valid_token(const char *token, unsigned length)
 {
     return length == ADMIN_TOKEN_LENGTH &&
@@ -125,8 +135,6 @@ void local_admin_wake_work(void)
     xEventGroupSetBits(events, WORK_WAKEUP);
 }
 
-static void new_request_id(char id[37]);
-
 static const char *cloud_error_locked(void)
 {
     if (!state.token_configured) return "token_missing";
@@ -142,17 +150,27 @@ const char *local_admin_cloud_error(uint32_t token_revision)
     xSemaphoreGive(state_mutex);
     return error;
 }
+#endif
+
+static void new_request_id(char id[37]);
 
 static const char *queue_control_locked(const char *action, const char *source, const ble_auto_request_t *automatic,
                                         const byd_legacy_config_status_t *legacy)
 {
     bool ble_available = legacy->ready && legacy->mode != BYD_CLOUD_ONLY;
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     if (legacy->mode == BYD_BLE_ONLY) {
         if (!ble_available) return "ble_not_ready";
     } else if (!ble_available) {
         const char *error = cloud_error_locked();
         if (error) return error;
     }
+#else
+    if (legacy->mode == BYD_CLOUD_ONLY) return VEHICLE_MODEM_DISABLED_REASON;
+    if (!ble_available) {
+        return legacy->mode == BYD_BLE_ONLY ? "ble_not_ready" : VEHICLE_MODEM_DISABLED_REASON;
+    }
+#endif
 
     new_request_id(state.command.id);
     state.command.action = action;
@@ -277,7 +295,8 @@ static esp_err_t status(httpd_req_t *req)
     cJSON *event_json = cJSON_CreateObject();
     cJSON *legacy_json = cJSON_CreateObject();
     cJSON *firmware = cJSON_CreateObject();
-    if (!root || !wifi_json || !control_json || !ble_json || !event_json || !legacy_json || !firmware) {
+    cJSON *system = cJSON_CreateObject();
+    if (!root || !wifi_json || !control_json || !ble_json || !event_json || !legacy_json || !firmware || !system) {
         cJSON_Delete(root);
         cJSON_Delete(wifi_json);
         cJSON_Delete(control_json);
@@ -285,6 +304,7 @@ static esp_err_t status(httpd_req_t *req)
         cJSON_Delete(event_json);
         cJSON_Delete(legacy_json);
         cJSON_Delete(firmware);
+        cJSON_Delete(system);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, NULL);
     }
 
@@ -310,6 +330,13 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddStringToObject(firmware, "version", app->version);
     cJSON_AddStringToObject(firmware, "compiledAt", compiled_at);
     cJSON_AddItemToObject(root, "firmware", firmware);
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+    cJSON_AddBoolToObject(system, "has4g", true);
+#else
+    cJSON_AddBoolToObject(system, "has4g", false);
+#endif
+    cJSON_AddStringToObject(system, "chip", CONFIG_IDF_TARGET);
+    cJSON_AddItemToObject(root, "system", system);
 
     int64_t now_ms = (int64_t)time(NULL) * 1000;
     xSemaphoreTake(state_mutex, portMAX_DELAY);
@@ -331,6 +358,13 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddStringToObject(control_json, "source", state.command.source ? state.command.source : "");
     cJSON_AddStringToObject(control_json, "state", state.command_state);
     cJSON_AddStringToObject(control_json, "reason", state.command_reason);
+#if !CONFIG_QCBY_ENABLE_4G_MODEM
+    bool ble_failed = !state.command_pending && strcmp(state.command_channel, "ble") == 0 &&
+                      strcmp(state.command_state, "confirmed") != 0;
+    if (ble_failed || (state.command_reason && strcmp(state.command_reason, VEHICLE_MODEM_DISABLED_REASON) == 0)) {
+        cJSON_AddStringToObject(control_json, "message", VEHICLE_MODEM_DISABLED_MESSAGE);
+    }
+#endif
     cJSON_AddStringToObject(control_json, "channel", state.command_channel);
     cJSON_AddBoolToObject(control_json, "preconnHit", state.command_preconn_hit);
     cJSON_AddNumberToObject(control_json, "lastMs", (double)(state.command_pending ?
@@ -629,6 +663,7 @@ static esp_err_t ble_config(httpd_req_t *req)
 static esp_err_t update_token(httpd_req_t *req)
 {
     if (local_http_authorize(req, true) == ACCESS_DENIED) return ESP_FAIL;
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     if (req->content_len != 0 && req->content_len != ADMIN_TOKEN_LENGTH) {
         return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected a 64-character hex token");
     }
@@ -650,16 +685,23 @@ static esp_err_t update_token(httpd_req_t *req)
     memset(token, 0, sizeof(token));
     xEventGroupSetBits(events, WORK_WAKEUP);
     return accepted(req);
+#else
+    return local_http_error(req, "409 Conflict", VEHICLE_MODEM_DISABLED_MESSAGE, req->content_len != 0);
+#endif
 }
 
 static esp_err_t refresh(httpd_req_t *req)
 {
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     if (req->content_len != 0) {
         return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Unexpected request body");
     }
     xEventGroupSetBits(events, REFRESH_REQUESTED | WORK_WAKEUP);
     return accepted(req);
+#else
+    return local_http_error(req, "409 Conflict", VEHICLE_MODEM_DISABLED_MESSAGE, req->content_len != 0);
+#endif
 }
 
 static void new_request_id(char id[37])
@@ -692,9 +734,13 @@ static esp_err_t submit_control(httpd_req_t *req)
         if (strcmp(reason, "maintenance_busy") == 0) return httpd_resp_sendstr(req, "设备正在维护，请稍后再控车");
         if (strcmp(reason, "control_busy") == 0) return httpd_resp_sendstr(req, "正在处理另一条控车指令");
         if (strcmp(reason, "ble_not_ready") == 0) return httpd_resp_sendstr(req, "老钥匙蓝牙未就绪，请检查种子表和凭据");
+#if !CONFIG_QCBY_ENABLE_4G_MODEM
+        return httpd_resp_sendstr(req, VEHICLE_MODEM_DISABLED_MESSAGE);
+#else
         if (strcmp(reason, "token_missing") == 0) return httpd_resp_sendstr(req, "请先配置 4G 访问令牌");
         if (strcmp(reason, "unauthorized") == 0) return httpd_resp_sendstr(req, "4G 令牌未通过鉴权");
         return httpd_resp_sendstr(req, "4G 未上线，当前没有可用控车通道");
+#endif
     }
     return accepted(req);
 }
@@ -823,9 +869,12 @@ static esp_err_t update_wifi_radio(httpd_req_t *req)
 void local_admin_start(void)
 {
     state_mutex = xSemaphoreCreateMutex();
+    configASSERT(state_mutex);
+#if CONFIG_QCBY_ENABLE_4G_MODEM
     token_updates = xQueueCreate(1, ADMIN_TOKEN_LENGTH + 1);
     events = xEventGroupCreate();
-    configASSERT(state_mutex && token_updates && events);
+    configASSERT(token_updates && events);
+#endif
 
     local_wifi_start();
     byd_legacy_store_init();
