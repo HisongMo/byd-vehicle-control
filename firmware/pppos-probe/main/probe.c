@@ -30,6 +30,7 @@
 #include "event_log.h"
 #include "local_admin.h"
 #include "local_wifi.h"
+#include "usb_provision.h"
 #include "vehicle_status.h"
 
 static const char *const TAG = "pppos_probe";
@@ -47,7 +48,8 @@ static const char *const TAG = "pppos_probe";
 #define PPP_TEST_DROP BIT3
 
 #if !CONFIG_QCBY_VEHICLE_STATUS
-static const char *const HEALTH_URL = GATEWAY_URL "/healthz";
+#define GATEWAY_BASE_URL CONFIG_QCBY_GATEWAY_URL
+static const char *const HEALTH_URL = GATEWAY_BASE_URL "/healthz";
 #endif
 
 typedef struct {
@@ -403,7 +405,9 @@ static void run_vehicle_status(ppp_link_t *link)
             vehicle_control_set_cloud_online(true);
             local_admin_network("online");
             event_log_add_critical("4g", 'I', "4G PPP 已上线并完成网络校时");
+            vehicle_console_set_shortcuts(true);
             int command = status_session(link);
+            vehicle_console_set_shortcuts(false);
             vehicle_control_set_cloud_online(false);
             local_admin_network(command == 'q' ? "stopped" : "reconnecting");
             if (command != 'q') {
@@ -523,6 +527,7 @@ void app_main(void)
     vehicle_load_saved_token();
 #endif
     vehicle_control_start();
+    usb_provision_start();
 #endif
 #if CONFIG_QCBY_ENABLE_4G_MODEM
     init_modem();

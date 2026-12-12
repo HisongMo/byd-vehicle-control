@@ -22,6 +22,7 @@ sdkconfig
 sdkconfig.*
 !sdkconfig.defaults
 !sdkconfig.status.defaults
+!sdkconfig.bleonly.defaults
 *.apk
 *.aab
 *.ap_
@@ -67,3 +68,10 @@ tmp/
 *~
 .DS_Store
 Thumbs.db
+
+# PC flasher build output and generated firmware
+.venv/
+.build/
+dist/
+__pycache__/
+firmware-bundles/

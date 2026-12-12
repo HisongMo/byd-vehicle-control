@@ -34,6 +34,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedDispatcher
 import com.qcby.vehiclecontrol.SettingsStore
 import java.io.File
 import java.io.FileOutputStream
@@ -100,6 +101,7 @@ class LegacyKeyActivity : Activity() {
             main.post {
                 if (isDestroyed || isFinishing) return@post
                 qrRunning = WatchQrManager.isRunning()
+                if (!qrRunning) return@post
                 if (bmp != null) {
                     currentQrBitmap = bmp
                     qrImage.setImageBitmap(bmp)
@@ -156,14 +158,10 @@ class LegacyKeyActivity : Activity() {
                 WindowInsets.CONSUMED
             }
         }
-        val header = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            addView(button("‹ 返回") {
-                WatchQrManager.cancel(applicationContext)
-                finish()
-            })
-            addView(label("老钥匙扫码配网", 22, TEXT, true).apply { setPadding(dp(14), 0, 0, 0) })
+        val header = column().apply {
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            addView(label("车控配网助手", 24, TEXT, true))
+            add(this, label("比亚迪老钥匙扫码 · 一键同步 ESP32", 14, MUTED), 4)
         }
         root.addView(header)
         val content = column().apply { setPadding(dp(16), dp(8), dp(16), dp(28)) }
@@ -176,6 +174,11 @@ class LegacyKeyActivity : Activity() {
         buildKeyCard(content)
         buildBoardCard(content)
         setContentView(root)
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::handleBack
+            )
+        }
         root.requestFocus()
         watchEdits(mac, phone, password) { updateControls() }
         watchEdits(lanCode) { resetBoardStatus() }
@@ -242,8 +245,15 @@ class LegacyKeyActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        WatchQrManager.cancel(applicationContext)
-        super.onBackPressed()
+        handleBack()
+    }
+
+    private fun handleBack() {
+        if (WatchQrManager.isRunning()) {
+            cancelWatchQr()
+        } else {
+            moveTaskToBack(true)
+        }
     }
 
     private fun setTaskExcludedFromRecents(hidden: Boolean) {
@@ -506,7 +516,7 @@ class LegacyKeyActivity : Activity() {
         add(panel, lanMode, 9)
         lanFields = column().apply { visibility = View.GONE }
         add(panel, lanFields, 0)
-        ip = field(lanFields, "开发板 IPv4", "路由器分配的开发板地址", InputType.TYPE_CLASS_PHONE)
+        ip = field(lanFields, "开发板 IPv4", "192.168.x.x", InputType.TYPE_CLASS_PHONE)
         lanCode = field(lanFields, "LAN 口令", "开发板管理页显示的口令", SECRET_INPUT)
         add(lanFields, label("连接成功后加密保存 LAN 口令。", 13, MUTED), 6)
         detect = button("检测板子状态") {
@@ -733,7 +743,6 @@ class LegacyKeyActivity : Activity() {
         text = title
         textSize = 14f
         isAllCaps = false
-        contentDescription = if (title == "‹ 返回") "返回" else null
         setTextColor(if (primary) BACKGROUND else TEXT)
         minHeight = dp(48)
         setPadding(dp(14), dp(8), dp(14), dp(8))

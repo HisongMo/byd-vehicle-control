@@ -11,8 +11,8 @@ android {
         applicationId 'com.qcby.vehiclecontrol'
         minSdk 26
         targetSdk 36
-        versionCode 21
-        versionName '1.1.16'
+        versionCode 22
+        versionName '2.0.0'
     }
 
     compileOptions {
@@ -23,4 +23,6 @@ android {
 
 dependencies {
     implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.0.21'
+    testImplementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'org.json:json:20240303'
 }

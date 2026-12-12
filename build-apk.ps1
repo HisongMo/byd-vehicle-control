@@ -52,7 +52,7 @@ try {
     Invoke-AndroidTool $aapt @('compile', '--dir', (Join-Path $source 'res'), '-o', $resources)
     Invoke-AndroidTool $aapt @('link', '-o', $unsigned, '-I', $android, '--manifest', $manifest,
         '--java', $generated, '--min-sdk-version', '26', '--target-sdk-version', '36',
-        '--version-code', '21', '--version-name', '1.1.16',
+        '--version-code', '22', '--version-name', '2.0.0',
         '-R', $resources, '--auto-add-overlay')
 
     $sources = Get-ChildItem -LiteralPath @((Join-Path $source 'java'), $generated) -Filter '*.java' -File -Recurse |
@@ -69,7 +69,7 @@ try {
     Invoke-AndroidTool $compiler (@('--release', '17', '-encoding', 'UTF-8', '-cp', ($compilePlatform + ';' + $classes + ';' + $stdlib),
         '-d', $classes) + $sources)
     $classJar = Join-Path $work 'classes.jar'
-    Invoke-AndroidTool (Join-Path $jdk 'bin\jar.exe') @('--create', '--file', $classJar, '-C', $classes, '.', '-C', (Join-Path $source 'resources'), '.')
+    Invoke-AndroidTool (Join-Path $jdk 'bin\jar.exe') @('--create', '--file', $classJar, '-C', $classes, '.')
     $java = Join-Path $jdk 'bin\java.exe'
     Invoke-AndroidTool $java @('-cp', (Join-Path $tools 'lib\d8.jar'), 'com.android.tools.r8.D8',
         '--lib', $android, '--min-api', '26', '--output', $work, $classJar, $stdlib)
@@ -90,8 +90,6 @@ try {
         Copy-Item -Path (Join-Path $jniRoot '*') -Destination (Join-Path $libStage 'lib') -Recurse -Force
         Invoke-AndroidTool $jarExe @('uf0', $unsigned, '-C', $libStage, 'lib')
     }
-    Invoke-AndroidTool $jarExe @('uf', $unsigned, '-C', (Join-Path $source 'resources'), 'wbsk.properties')
-
     $aligned = Join-Path $work 'aligned.apk'
     Invoke-AndroidTool (Join-Path $tools 'zipalign.exe') @('-f', '-P', '16', '4', $unsigned, $aligned)
     if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
@@ -102,7 +100,8 @@ try {
     $signer = Join-Path $tools 'lib\apksigner.jar'
     $signed = Join-Path $work 'vehicle-control.apk'
     Invoke-AndroidTool $java @('-jar', $signer, 'sign', '--ks', $key, '--ks-key-alias', 'androiddebugkey',
-        '--ks-pass', 'pass:android', '--key-pass', 'pass:android', '--v4-signing-enabled', 'false',
+        '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
+        '--v2-signing-enabled', 'true', '--v3-signing-enabled', 'true', '--v4-signing-enabled', 'false',
         '--out', $signed, $aligned)
     Invoke-AndroidTool $java @('-jar', $signer, 'verify', '--verbose', $signed)
     Copy-Item -LiteralPath $signed -Destination $apk -Force

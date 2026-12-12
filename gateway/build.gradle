@@ -29,16 +29,8 @@ java {
     toolchain.languageVersion = JavaLanguageVersion.of(17)
 }
 
-def shared = '../app/src/main'
-sourceSets.main {
-    java.srcDir "$shared/java"
-    java.include 'com/qcby/vehiclecontrol/VehicleApi.java', 'com/qcby/vehiclecontrol/VehicleStatus.java',
-        'com/qcby/vehiclecontrol/Gateway*.java'
-    resources.srcDir "$shared/resources"
-}
-
-def kotlinSources = fileTree("$shared/java") {
-    include 'dev/vehiclebridge/byd/protocol/*.kt', 'com/qcby/vehiclecontrol/LocalAccount.kt'
+def kotlinSources = fileTree('src/main/java') {
+    include '**/*.kt'
 }
 def kotlinClasses = layout.buildDirectory.dir('classes/kotlin/main')
 tasks.register('compileKotlin', JavaExec) {
@@ -72,7 +64,6 @@ tasks.register('gatewayJar', Jar) {
     manifest.attributes 'Main-Class': 'com.qcby.vehiclecontrol.Gateway'
     from sourceSets.main.output
     from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
-    from("$shared/assets/licenses/byd-android-MIT.txt") { into 'META-INF/licenses' }
     exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', '**/module-info.class'
 }
 
@@ -81,5 +72,6 @@ tasks.register('gatewayBundle', Tar) {
     destinationDirectory = layout.buildDirectory.dir('distributions')
     compression = Compression.GZIP
     from tasks.named('gatewayJar', Jar)
-    from '../README.md'
+    from 'README.md'
+    from('deploy') { into 'deploy' }
 }

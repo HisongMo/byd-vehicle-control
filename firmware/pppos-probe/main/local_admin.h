@@ -12,6 +12,7 @@ void local_admin_result(const char *state);
 void local_admin_token_applied(bool configured);
 void local_admin_snapshot(const char *readings, int64_t reported_ms, bool stale);
 bool local_admin_take_token(char token[ADMIN_TOKEN_LENGTH + 1]);
+void local_admin_queue_token(const char token[ADMIN_TOKEN_LENGTH + 1]);
 bool local_admin_take_refresh(void);
 void local_admin_wait_work(uint32_t timeout_ms);
 void local_admin_wake_work(void);

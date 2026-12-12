@@ -237,6 +237,7 @@ object WatchQrManager {
         listener?.onQrReady(payload, round)
     }
 
+    @Synchronized
     private fun postSuccess(appCtx: Context, myGen: Int, material: WatchQrMaterial) {
         if (!isCurrent(myGen)) return
         clearPending(appCtx)
@@ -251,12 +252,15 @@ object WatchQrManager {
         }
     }
 
-    private fun savePending(appCtx: Context, uuid: String, imei: String) {
+    @Synchronized
+    private fun savePending(appCtx: Context, myGen: Int, uuid: String, imei: String): Boolean {
+        if (!isCurrent(myGen)) return false
         appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_UUID, uuid)
             .putString(KEY_IMEI, imei)
             .putLong(KEY_TS, System.currentTimeMillis())
             .apply()
+        return true
     }
 
     private fun clearPending(appCtx: Context) {
@@ -340,7 +344,7 @@ object WatchQrManager {
                     Thread.sleep(3000)
                     continue
                 }
-                savePending(appCtx, uuid, client.watchImei)
+                if (!savePending(appCtx, myGen, uuid, client.watchImei)) return
                 postQr(myGen, QR_PREFIX + uuid, round)
                 postStatus(myGen, "请用「比亚迪官方 App」扫码并点击确认（可先保存到相册再从相册扫）")
 

@@ -120,6 +120,12 @@ bool local_admin_take_token(char token[ADMIN_TOKEN_LENGTH + 1])
     return xQueueReceive(token_updates, token, 0) == pdTRUE;
 }
 
+void local_admin_queue_token(const char token[ADMIN_TOKEN_LENGTH + 1])
+{
+    xQueueOverwrite(token_updates, token);
+    local_admin_wake_work();
+}
+
 bool local_admin_take_refresh(void)
 {
     return (xEventGroupClearBits(events, REFRESH_REQUESTED) & REFRESH_REQUESTED) != 0;
@@ -681,9 +687,8 @@ static esp_err_t update_token(httpd_req_t *req)
         memset(token, 0, sizeof(token));
         return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected a 64-character hex token");
     }
-    xQueueOverwrite(token_updates, token);
+    local_admin_queue_token(token);
     memset(token, 0, sizeof(token));
-    xEventGroupSetBits(events, WORK_WAKEUP);
     return accepted(req);
 #else
     return local_http_error(req, "409 Conflict", VEHICLE_MODEM_DISABLED_MESSAGE, req->content_len != 0);

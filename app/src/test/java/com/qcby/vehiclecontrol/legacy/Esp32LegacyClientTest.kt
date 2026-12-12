@@ -67,7 +67,7 @@ object Esp32LegacyClientTest {
         check(board.events == listOf("GET /api/status", "POST /api/legacy/config", "GET /api/status"))
 
         board.requiredAuth = "Basic " + Base64.getEncoder().encodeToString("admin:$code".toByteArray())
-        val lan = board.client(Esp32LegacyClient.Target.lan("192.168.123.45", code))
+        val lan = board.client(Esp32LegacyClient.Target.lan("192.168.50.11", code))
         board.expectedMode = LegacyMode.BLE_ONLY.wireValue
         check(lan.write(LegacyKeyConfig.fromInput(mac, phone, password, LegacyMode.BLE_ONLY)).status.ready)
         board.confirmWrite = false

@@ -3,6 +3,7 @@
 #if CONFIG_QCBY_VEHICLE_STATUS
 #include <inttypes.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,20 +18,32 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "event_log.h"
+#include "freertos/queue.h"
 #include "local_admin.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "usb_provision.h"
 #include "vehicle_status.h"
+
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+static QueueHandle_t console_commands;
+static atomic_bool console_shortcuts;
+#endif
 
 void vehicle_console_init(void)
 {
     usb_serial_jtag_driver_config_t config = {
         .tx_buffer_size = 1024,
-        .rx_buffer_size = 128,
+        .rx_buffer_size = 256,
     };
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));
     usb_serial_jtag_vfs_use_driver();
+    usb_provision_init();
+#if CONFIG_QCBY_ENABLE_4G_MODEM
+    console_commands = xQueueCreate(8, sizeof(char));
+    ESP_ERROR_CHECK(console_commands ? ESP_OK : ESP_ERR_NO_MEM);
+#endif
 }
 
 #if CONFIG_QCBY_ENABLE_4G_MODEM
@@ -40,7 +53,8 @@ void vehicle_console_init(void)
 #define MAX_STATUS_AGE_MS INT64_C(40000)
 
 static const char *const TAG = "vehicle_status";
-static const char *const STATUS_URL = GATEWAY_URL "/v1/vehicle/status";
+#define GATEWAY_BASE_URL CONFIG_QCBY_GATEWAY_URL
+static const char *const STATUS_URL = GATEWAY_BASE_URL "/v1/vehicle/status";
 static char authorization[sizeof("Bearer ") + TOKEN_SIZE] = "Bearer ";
 static int64_t last_good_ms;
 static esp_http_client_handle_t gw_client;
@@ -149,42 +163,38 @@ bool vehicle_apply_web_token(void)
 
 void vehicle_wait_for_token(void)
 {
-    char token[TOKEN_SIZE + 1] = {0};
-    size_t length = 0;
-    bool overflow = false;
     ESP_LOGI(TAG, "WAIT_TOKEN");
     while (!vehicle_has_token()) {
-        vehicle_apply_web_token();
-        if (vehicle_has_token()) {
-            break;
-        }
-        char byte;
-        if (usb_serial_jtag_read_bytes(&byte, 1, pdMS_TO_TICKS(250)) != 1 || byte == '\r') {
-            continue;
-        }
-        if (byte == '\n') {
-            if (!overflow && local_admin_valid_token(token, length)) {
-                apply_token(token, true);
-                break;
-            }
-            memset(token, 0, sizeof(token));
-            length = 0;
-            overflow = false;
-            continue;
-        }
-        if (length == TOKEN_SIZE) {
-            overflow = true;
-        } else {
-            token[length++] = byte;
-        }
+        if (!vehicle_apply_web_token()) local_admin_wait_work(250);
     }
-    memset(token, 0, sizeof(token));
+}
+
+void vehicle_console_handle_legacy(const char *line)
+{
+    if (line[0] && !line[1] && vehicle_console_handle_shortcut(line[0])) return;
+    const char *token = strncmp(line, "TOKEN ", sizeof("TOKEN ") - 1) == 0 ?
+                        line + sizeof("TOKEN ") - 1 : line;
+    if (local_admin_valid_token(token, strlen(token))) local_admin_queue_token(token);
+}
+
+bool vehicle_console_handle_shortcut(char command)
+{
+    if (!atomic_load(&console_shortcuts) || !command || !strchr("dpqw", command)) return false;
+    xQueueSend(console_commands, &command, 0);
+    local_admin_wake_work();
+    return true;
+}
+
+void vehicle_console_set_shortcuts(bool enabled)
+{
+    if (enabled) xQueueReset(console_commands);
+    atomic_store(&console_shortcuts, enabled);
 }
 
 int vehicle_console_command(unsigned ticks)
 {
-    unsigned char byte;
-    return usb_serial_jtag_read_bytes(&byte, 1, ticks) == 1 ? byte : 0;
+    char byte;
+    return xQueueReceive(console_commands, &byte, ticks) == pdTRUE ? byte : 0;
 }
 
 static bool read_metric(const cJSON *readings, const metric_t *metric, double *value)

@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QCBY · ESP32 刷机与配网助手</title>
+  <link rel="stylesheet" href="/wizard.css">
+  <script src="/wizard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span>QCBY <span class="brand-divider"></span><span class="brand-name">车控配网助手</span></div>
+      <button id="shutdown" class="button quiet" type="button">退出助手</button>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="intro">
+      <h1>ESP32 刷机与配网</h1>
+      <p>用一条 USB 数据线，为开发板刷入固件并连接家庭 Wi-Fi。</p>
+    </div>
+    <div class="workspace">
+      <aside class="sidebar" aria-label="向导进度">
+        <ol class="steps">
+          <li data-index="1" aria-current="step"><span class="step-index" aria-hidden="true">1</span><div><strong>连接开发板</strong><small>识别 USB 串口和芯片</small></div></li>
+          <li data-index="2"><span class="step-index" aria-hidden="true">2</span><div><strong>刷入固件</strong><small>选择匹配的固件方案</small></div></li>
+          <li data-index="3"><span class="step-index" aria-hidden="true">3</span><div><strong>连接家庭 <span class="keep-together">Wi-Fi</span></strong><small>通过 USB 写入网络设置</small></div></li>
+          <li data-index="4"><span class="step-index" aria-hidden="true">4</span><div><strong>配网完成</strong><small>打开局域网管理后台</small></div></li>
+          <li data-index="5"><span class="step-index" aria-hidden="true">5</span><div><strong>扫码写入老钥匙</strong><small>官方 App 扫码直推板端</small></div></li>
+        </ol>
+        <div class="sidebar-foot" id="device-summary">等待开发板连接</div>
+      </aside>
+      <div class="flow">
+        <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+        <section class="panel" id="step-1" aria-labelledby="title-1">
+          <div class="panel-head"><h2 id="title-1" tabindex="-1">连接开发板</h2><span class="tag" id="port-status">等待 USB</span></div>
+          <p>用支持数据传输的 USB 线连接 ESP32-C3 或 ESP32-S3。检测前请关闭串口监视器。</p>
+          <label for="ports">USB 串口</label>
+          <div class="control-row">
+            <select id="ports"><option value="">正在查找串口…</option></select>
+            <button id="refresh" class="button secondary" type="button">刷新串口</button>
+          </div>
+          <div class="actions">
+            <button id="detect" class="button primary" type="button" disabled>检测芯片 <span aria-hidden="true">→</span></button>
+            <button id="skip-connect" class="button link" type="button" disabled>跳过刷机，直接配 Wi-Fi</button>
+            <button id="goto-qr-direct" class="button link" type="button">已有开发板？直接扫码写钥匙</button>
+          </div>
+          <details class="help"><summary>找不到串口或芯片？</summary><p>换一条支持数据传输的 USB 线，直接连接电脑的 USB 口。如果能看到串口但无法检测芯片，可按住 BOOT，短按 RESET，再松开 BOOT 后重试。</p></details>
+        </section>
+        <section class="panel" id="step-2" aria-labelledby="title-2" hidden>
+          <div class="panel-head"><h2 id="title-2" tabindex="-1">刷入固件</h2><span class="tag" id="chip-status"></span></div>
+          <p>选择与你的开发板配置一致的方案。刷写过程中请保持 USB 连接。</p>
+          <fieldset id="firmware" class="firmware"><legend class="sr-only">固件方案</legend></fieldset>
+          <div class="options">
+            <label class="check"><input id="seed" type="checkbox" checked> 同时写入通用 bydseed.bin（推荐）</label>
+            <label class="check"><input id="erase" type="checkbox"> 清空旧配置（包括已保存的 Wi-Fi 等板载设置）</label>
+          </div>
+          <div id="flash-state" class="task" hidden>
+            <div class="progress-label"><span id="flash-message" role="status">正在准备刷机…</span><output id="flash-percent">0%</output></div>
+            <progress id="flash-progress" aria-label="刷机进度" max="100" value="0"></progress>
+            <details class="help"><summary>查看刷机日志</summary><pre id="flash-logs"></pre></details>
+          </div>
+          <div class="actions">
+            <button id="flash" class="button primary" type="button">一键刷入固件 <span aria-hidden="true">→</span></button>
+            <button id="skip-flash" class="button link" type="button">跳过刷机，直接配 Wi-Fi</button>
+          </div>
+          <button class="button quiet back" id="back-flash" type="button">← 返回串口选择</button>
+        </section>
+        <section class="panel" id="step-3" aria-labelledby="title-3" hidden>
+          <div class="panel-head"><h2 id="title-3" tabindex="-1">连接家庭 Wi-Fi</h2><span class="tag" id="usb-status">等待 USB</span></div>
+          <div id="wifi-hotspot" class="result" hidden>
+            <div class="result-row">
+              <div>
+                <div class="result-label">板载热点（AP）</div>
+                <div class="address"><span id="wifi-ap-ssid"></span>（192.168.4.1）</div>
+                <div>热点密码：<span id="wifi-ap-password" class="address code"></span></div>
+              </div>
+              <button id="wifi-copy-ap-password" class="button secondary" type="button" disabled>复制热点密码</button>
+            </div>
+          </div>
+          <div id="already-online" class="connected" hidden>
+            <div>
+              <strong>板子已连入 Wi-Fi，可直接写钥匙</strong>
+              <p id="online-url" class="address"></p>
+              <p id="online-cred" class="micro"></p>
+            </div>
+            <div class="actions">
+              <button id="online-to-qr" class="button primary" type="button">直接扫码写入老钥匙 <span aria-hidden="true">→</span></button>
+              <button id="open-online" class="button secondary" type="button">打开管理后台 ↗</button>
+              <button id="copy-online-code" class="button secondary" type="button">复制口令</button>
+            </div>
+          </div>
+          <p id="usb-message" role="status">正在等待开发板的 USB 配网服务…</p>
+          <button id="retry-usb" class="button secondary" type="button" hidden>重新连接 USB</button>
+          <div id="wifi-fields" hidden>
+            <div class="scan-head"><p>开发板仅支持 2.4 GHz Wi-Fi。可以从列表选择，也可以手动输入。</p><button id="scan" class="button secondary" type="button">重新扫描</button></div>
+            <div id="networks" class="networks" aria-label="扫描到的 Wi-Fi" hidden></div>
+            <p id="scan-status" class="micro" role="status"></p>
+            <form id="wifi-form" autocomplete="off">
+              <label for="ssid">Wi-Fi 名称（SSID）</label>
+              <input id="ssid" type="text" spellcheck="false" autocomplete="off" required>
+              <label for="password">Wi-Fi 密码 <small>开放网络可留空</small></label>
+              <div class="control-row">
+                <input id="password" type="password" autocomplete="new-password" spellcheck="false">
+                <button id="show-password" class="button secondary" type="button" aria-pressed="false">显示密码</button>
+              </div>
+              <div class="actions"><button id="write-wifi" class="button primary" type="submit">写入 Wi-Fi 并联网 <span aria-hidden="true">→</span></button></div>
+              <p id="wifi-progress" class="micro" role="status" hidden></p>
+            </form>
+          </div>
+          <button class="button quiet back" id="back-wifi" type="button">← 返回串口选择</button>
+        </section>
+        <section class="panel" id="step-4" aria-labelledby="title-4" hidden>
+          <div class="panel-head"><h2 id="title-4" tabindex="-1">配网完成</h2><span class="tag verified">已联网</span></div>
+          <p id="complete-status" role="status"></p>
+          <div class="result">
+            <div class="result-row"><div><div class="result-label">局域网管理后台</div><div id="admin-url" class="address"></div></div><button id="open-admin" class="button secondary" type="button">打开管理后台 ↗</button></div>
+            <div class="result-row"><div><div class="result-label">局域网访问用户名</div><div id="lan-user" class="address code">admin</div></div><button id="copy-user" class="button secondary" type="button">复制用户名</button></div>
+            <div class="result-row"><div><div class="result-label">局域网访问口令</div><div id="lan-code" class="address code"></div></div><button id="copy-code" class="button secondary" type="button">复制口令</button></div>
+            <div id="done-hotspot" class="result-row" hidden>
+              <div>
+                <div class="result-label">板载热点（车旁调试用）</div>
+                <div id="done-ap-ssid" class="address"></div>
+                <div>热点密码：<span id="done-ap-password" class="address code"></span></div>
+              </div>
+              <button id="done-copy-ap-password" class="button secondary" type="button" disabled>复制热点密码</button>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="goto-qr" class="button primary" type="button">下一步：电脑扫码写入老钥匙 <span aria-hidden="true">→</span></button>
+          </div>
+          <div class="next-step">支持安卓与 iOS 用户直接用手机上的「比亚迪官方 App」扫描下一步二维码，无需安装额外手机配网 App。</div>
+          <button class="button quiet back" id="back-done" type="button">← 连接另一块开发板</button>
+        </section>
+        <section class="panel" id="step-5" aria-labelledby="title-5" hidden>
+          <div class="panel-head"><h2 id="title-5" tabindex="-1">扫码写入老钥匙</h2><span class="tag" id="qr-tag">等待扫码</span></div>
+          <p>点击生成授权二维码，用手机上的「比亚迪官方 App」（安卓 / iOS 均可）直接对准电脑屏幕扫一扫并点击确认。</p>
+          <div class="qr-box">
+            <p id="qr-status" class="micro" role="status">尚未开始扫码。</p>
+            <div id="qr-frame" class="qr-frame" hidden><img id="qr-img" alt="比亚迪手表授权二维码"></div>
+            <div class="actions">
+              <button id="qr-start" class="button primary" type="button">生成授权二维码</button>
+              <button id="qr-cancel" class="button secondary" type="button" hidden>取消扫码</button>
+            </div>
+          </div>
+          <form id="key-form" autocomplete="off" class="key-form">
+            <div class="section-sep">核对老钥匙三要素与目标开发板</div>
+            <label for="key-mac">车机 MAC</label>
+            <input id="key-mac" type="text" placeholder="12 位十六进制，可带冒号" spellcheck="false" autocomplete="off" required>
+            <label for="key-phone">车主手机号</label>
+            <input id="key-phone" type="text" inputmode="numeric" placeholder="11 位数字" spellcheck="false" autocomplete="off" required>
+            <div id="phone-cands" class="cand-row" hidden></div>
+            <label for="key-pwd">28 位蓝牙密码</label>
+            <div class="control-row">
+              <input id="key-pwd" type="password" placeholder="28 位十六进制字符" spellcheck="false" autocomplete="new-password" required>
+              <button id="show-key-pwd" class="button secondary" type="button" aria-pressed="false">显示密码</button>
+            </div>
+            <div class="options">
+              <label class="check"><input id="key-ble-only" type="checkbox"> 仅蓝牙直连模式（纯 C3 / S3 无 4G 裸板请勾选；带 4G 完整版不勾选即「蓝牙优先 + 4G 兜底」）</label>
+              <label class="check"><input id="key-hotspot" type="checkbox"> 开发板热点模式（192.168.4.1，无需局域网口令）</label>
+            </div>
+            <div id="key-lan-group">
+              <label for="key-board-ip">开发板局域网 IP</label>
+              <input id="key-board-ip" type="text" placeholder="例如 192.168.x.x" spellcheck="false" autocomplete="off">
+              <label for="key-board-code">局域网访问口令 <small>用户名固定为 admin</small></label>
+              <div class="control-row">
+                <input id="key-board-code" type="password" placeholder="填入上一步显示的局域网访问口令" spellcheck="false" autocomplete="off">
+                <button id="show-board-code" class="button secondary" type="button" aria-pressed="false">显示口令</button>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="push-key" class="button primary" type="submit">一键写入开发板并验证 ✓</button>
+            </div>
+            <div id="push-result" class="connected" hidden></div>
+          </form>
+          <button class="button quiet back" id="back-qr" type="button">← 返回上一步</button>
+        </section>
+      </div>
+    </div>
+    <footer class="foot"><span>服务仅在本机运行</span><span id="version"></span></footer>
+    <noscript>请启用 JavaScript 后重新加载此页面。</noscript>
+  </main>
+</body>
+</html>

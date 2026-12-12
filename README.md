@@ -1,86 +1,73 @@
-# 车控助手（比亚迪无感控车套件）
+# 比亚迪无感控车套件 v2.0
 
-本仓库包含 Android 客户端、ESP32-C3 / ESP32-S3 车载固件和自托管 Java 网关。Android App 可以直连比亚迪车云。车载固件优先经老钥匙 BLE 直连车机，并可在符合条件时通过 4G 和网关兜底。
+可从 [GitHub Releases](https://github.com/Ling-G/byd-vehicle-control/releases) 直接下载 `QCBY-ESP32-Flasher.exe` 和 `vehicle-control.apk`。请使用同一版本的 SHA256SUMS.txt 校验文件。
 
-| 目录 | 功能 |
+公开版 4G 固件的 CONFIG_QCBY_GATEWAY_URL 默认为 https://gateway.example.com/byd（占位地址）。使用 4G 兜底前，请在 ESP-IDF menuconfig 的 QCBY board application 中设置自建网关的 HTTPS 地址（末尾不加斜杠），重新编译并刷入固件。纯蓝牙版无需配置网关。
+
+## 零门槛上手流程
+
+准备 Windows 10/11 x64 电脑、USB 数据线和装有比亚迪官方 App 的手机。**Android 和 iOS 都能扫电脑屏幕上的码，无需另装手机助手。**
+
+1. **连接开发板。** 双击单文件 `QCBY-ESP32-Flasher.exe`，在浏览器向导中连接原生 USB 接口，自动识别 ESP32-C3 或 ESP32-S3。
+2. **一键刷入。** 三选一，C3 带 ML307A 选 `c3-4g-ble`，裸 C3 选 `c3-bleonly`，裸 S3 选 `s3-bleonly`。保留默认勾选的共享种子表 `bydseed.bin`。默认保留 NVS 配置。
+3. **通过 USB 配网。** 选择 2.4 GHz Wi-Fi 并写入，电脑无需切换热点。已联网可点「直接扫码写入老钥匙 →」。
+4. **查看管理信息。** 联网后向导显示局域网管理地址、用户名 `admin`、局域网访问口令和板载热点 `QCBY-XXXXXX` 的名称与密码，并尝试自动打开管理后台。
+5. **扫码写入并验证。** 让电脑能访问开发板和互联网。回到向导生成 BYD Watch 授权二维码，用比亚迪官方 App 扫码确认。核对自动回填的车机 MAC、车主手机号和 28 位十六进制蓝牙密码，点击「一键写入开发板并验证」。助手会按需补传种子表，回读就绪状态并核对车机 MAC。
+
+已配好网络的板子可从第 1 步直达第 5 步。详见[刷机助手指南](pc-flasher/README.md)。公开仓库为 [Ling-G/byd-vehicle-control](https://github.com/Ling-G/byd-vehicle-control)。
+
+## 四个模块
+
+| 模块 | 用途 |
 | --- | --- |
-| `app/` | Android 8.0+ 原生客户端。支持登录、选车、查看车况、门窗提醒、手动云控和手机端 BLE 靠近解锁／远离锁车。 |
-| `firmware/pppos-probe/` | 支持 ESP32-C3 + ML307A 完整版和 C3 / S3 裸板纯蓝牙版。提供老钥匙 BLE、远距预连、靠近解锁／远离锁车、BOOT 键 Wi-Fi 开关和双槽网页 OTA。 |
-| `gateway/` | Java 17 自托管网关。通过 HTTPS 接收开发板的查询与控车请求，并转发到比亚迪车云。 |
+| [pc-flasher/](pc-flasher/) | v1.1.0 Windows x64 单文件助手。内置三套固件、共享种子表、USB 配网及基于 Unicorn 的 ARM64 Watch 扫码与 ESP32 写入功能。运行免装 Python 和 ESP-IDF。 |
+| [app/](app/) | 可选的「车控配网助手」2.0.0，支持 Android 8.0+。提供 Watch 扫码授权，使用 AndroidKeyStore 管理密钥，以 AES-GCM 加密本地缓存，内置 `bydseed.bin` 并支持一键写入。仅声明 `android.permission.INTERNET`，无定位、蓝牙或后台服务权限。 |
+| [firmware/pppos-probe/](firmware/pppos-probe/README.md) | 三种板型均支持 BYD Legacy 老钥匙 BLE 直控、远距预连和 USB 配网。BOOT 控制 Wi-Fi，C3 用 GPIO9，S3 用 GPIO0。4 MB 双槽 Web OTA 保留 NVS 和 `smsdata` 种子表。仅 ML307A 版支持 4G 兜底。 |
+| [gateway/](gateway/) | Java 17 独立 4G 兜底网关。源码和资源均在 `gateway/src/main/`，构建不依赖 Android 工程。 |
 
-**仓库说明**。完整构建版包含协议静态表、`wbsk.properties`、ARM 原生 `libwbsk_crypto_tool.so` 和通用 `bydseed.bin`，仅供个人学习研究与自用。请在各客户端的运行环境中配置自己的账号、车辆、网关令牌和 Wi-Fi 凭据。
+USB 配网使用 `QCBY_HELLO`、`QCBY_WIFI_SCAN`、`QCBY_WIFI_SET` 和 `QCBY_NET_INFO`。纯 BLE 版仍有 Wi-Fi 管理页，无需部署网关。
 
-## Android App
+## 从源码构建
 
-在「设置 → 账号设置」登录并选择车辆。操作 PIN 使用官方比亚迪 App 中设置的六位 PIN。授权账号可开启「授权账号登录」。在「蓝牙」绑定车辆后，可在「自动化设置」配置靠近和远离阈值。
+以下 PowerShell 命令均从仓库根目录执行。仅使用成品 EXE 可跳过本节。
 
-「老钥匙扫码配网」由 `LegacyKeyActivity` 和 `WatchQrManager` 提供。客户端生成比亚迪 Watch 授权二维码，由车主使用官方比亚迪 App 扫码确认。返回的老钥匙信息可回填到表单。若授权响应未提供车主手机号，请手动补填。兼容性取决于车辆和账号是否支持老钥匙 BLE。
+### Android 与网关
 
-老钥匙缓存和保存的 LAN 口令使用 AndroidKeyStore 管理的 AES-GCM 密钥加密。可连接开发板热点 `192.168.4.1`，或输入路由器分配的开发板 IPv4 和 LAN 口令。在「一键写入并验证」中，App 检测板端状态，在缺少种子表时上传内置的通用 `bydseed.bin`，再写入配置并确认板端就绪。
-
-### 构建 APK
-
-在 Windows 安装 JDK 17、Android SDK Platform 36 和 Build Tools 36.1.0。脚本默认从 `ANDROID_HOME` 或当前用户的默认 SDK 目录读取 SDK。Gradle 包装器的发行包包含 Kotlin 2.0.21 编译器。首次构建可先运行 `gradlew.bat --version` 初始化缓存，或给脚本的 `-KotlinLib` 传入包含编译器及运行时 JAR 的目录。以下命令从仓库根目录运行。
+设置 `JAVA_HOME` 指向 JDK 17。Android 还需 SDK Platform 36、Build-Tools 36.1.0 和 Kotlin 2.0.21。脚本默认从 Gradle 缓存查找编译器，另备编译器及运行库时可用 `-KotlinLib` 指定目录。
 
 ```powershell
-.\gradlew.bat --version
-powershell -ExecutionPolicy Bypass -File .\build-apk.ps1 -JavaHome $env:JAVA_HOME
+.\build-apk.ps1 -JavaHome $env:JAVA_HOME
+.\gradlew.bat -p gateway gatewayJar
 ```
 
-将 `JAVA_HOME` 指向 JDK 17，或在 `-JavaHome` 中填写实际安装目录。SDK 位于其他位置时可传 `-AndroidSdk`。产物为 `app/build/outputs/apk/debug/vehicle-control.apk`，签名使用构建时生成的调试密钥。覆盖安装需要沿用同一签名密钥。
+产物分别为 `app/build/outputs/apk/debug/vehicle-control.apk` 和 `gateway/build/libs/qcby-gateway.jar`。
 
-## ESP32-C3 / ESP32-S3 固件
+### 固件
 
-开发板可与手机通过系统蓝牙配对，并识别已配对手机的随机地址。检测到绑定设备的远距信号时，固件预连并鉴权车机。靠近触发时可复用连接。ESP32-C3 + ML307A 完整版默认走 BLE 优先和 4G 兜底。C3 / S3 裸板纯蓝牙版支持 BLE 直连、App 老钥匙配网、Wi-Fi 管理和网页 OTA。当 BLE 指令已发出但结果未知时，固件结束本次操作。BOOT 键切换板载 Wi-Fi（C3 默认 GPIO9，S3 默认 GPIO0）。网页 OTA 写入备用应用槽，保留 NVS 和种子表。
+在 ESP-IDF 5.5.6 环境中按板型选择一条命令。三套配置使用独立构建目录。
 
-### 构建固件
-
-在已激活的 ESP-IDF 5.5.6 环境中，从仓库根目录运行。
-
-**ESP32-C3 + ML307A 完整版（蓝牙优先 + 4G 兜底，BOOT=GPIO9）**
-
-```sh
+```powershell
+# c3-4g-ble
 idf.py -C firmware/pppos-probe -B build/vehicle-status -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.status -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults" build
-```
 
-**纯 ESP32-C3（无 4G 裸板，Flash ≥ 4 MB，BOOT=GPIO9）**
-
-```sh
+# c3-bleonly
 idf.py -C firmware/pppos-probe -B build/vehicle-ble-c3 -D IDF_TARGET=esp32c3 -D SDKCONFIG=sdkconfig.ble-c3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
-```
 
-**纯 ESP32-S3（无 4G 裸板，Flash ≥ 4 MB，BOOT=GPIO0）**
-
-```sh
+# s3-bleonly
 idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D SDKCONFIG=sdkconfig.ble-s3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
 ```
 
-各构建的 `-B` 目录包含应用镜像 `qcby-pppos-probe.bin`。完整版的 4G 车况查询和控车需要自托管网关。通过同一构建命令的 `menuconfig` 目标，在「QCBY board application → Gateway HTTPS base URL」填入自己的 HTTPS 入口，再运行 `build`。板端令牌从管理页配置。接线、构建配置和 OTA 操作见固件文档。[固件 README](firmware/pppos-probe/README.md)
+### Windows 刷机助手
 
-## 自托管 Gateway
+使用 Python 3.13 x64 和已准备好的 `pc-flasher/firmware-bundles/`。打包前如有固件更新，先同步镜像和清单。
 
-网关复用 App 的比亚迪账号和控车协议。车辆静止检查、UUID 幂等、结果回查和账号保活在服务端完成。Java 17 和 Gradle 包装器即可从根目录构建。Windows 可将 `sh ./gradlew` 换为 `.\gradlew.bat`。
-
-```sh
-sh ./gradlew -p gateway gatewayJar
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\pc-flasher\build_exe.ps1
+.\pc-flasher\dist\QCBY-ESP32-Flasher.exe --self-check
 ```
 
-产物 `gateway/build/libs/qcby-gateway.jar` 包含运行所需的 Java 依赖。`gatewayBundle` 可将 JAR 与本 README 打包成 `gateway/build/distributions/qcby-gateway-linux.tar.gz`。
+## 使用边界与许可
 
-在 Linux 主机上设置 `GATEWAY_ADMIN_PASSWORD`，使用独立的 16–256 字符密码。将 `GATEWAY_STATE_DIR` 指向仅网关运行账户可访问的持久目录，然后启动服务。
+仅为本人有权管理的车辆配网。请在可信网络操作，勿公开串口输出、授权二维码或带凭据的截图。首次上车请在现场确认锁车与解锁结果。
 
-```sh
-java -jar gateway/build/libs/qcby-gateway.jar
-```
-
-在另一个终端检查网关进程。
-
-```sh
-curl -fsS http://127.0.0.1:8080/healthz
-```
-
-默认监听 `127.0.0.1:8080`。通过 HTTPS 反向代理暴露 `/admin/` 和 `/v1/`。若采用 `/byd` 作为外部前缀，代理应在转发前移除此前缀，固件中的网关 URL 则需包含该前缀。登录后台配置 BYD 账号、操作 PIN 和车辆，生成设备令牌后在开发板管理页录入。
-
-## 第三方代码
-
-比亚迪账号协议与 WBSK 实现源自 `byd-android`。许可声明见 [byd-android MIT 许可](app/src/main/assets/licenses/byd-android-MIT.txt)。
+比亚迪账号协议及 WBSK 实现沿用 `byd-android`，见 [MIT 许可声明](gateway/src/main/resources/META-INF/licenses/byd-android-MIT.txt)。

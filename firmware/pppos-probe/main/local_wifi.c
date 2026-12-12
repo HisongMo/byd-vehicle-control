@@ -2,6 +2,7 @@
 
 #if CONFIG_QCBY_VEHICLE_STATUS
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bootloader_random.h"
@@ -19,6 +20,7 @@
 #include "freertos/task.h"
 #include "event_log.h"
 #include "local_wifi.h"
+#include "usb_provision.h"
 #include "vehicle_operation.h"
 #include "lwip/inet.h"
 #include "nvs_flash.h"
@@ -31,6 +33,14 @@
 #endif
 #endif
 #define BOOT_BUTTON_GPIO ((gpio_num_t)CONFIG_QCBY_BOOT_BUTTON_GPIO)
+#define USB_CONNECT_TIMEOUT_US INT64_C(20000000)
+#define USB_SCAN_WAIT_US INT64_C(5000000)
+#define SCAN_RECORD_LIMIT 24
+
+typedef struct {
+    local_wifi_settings_t settings;
+    bool from_usb;
+} wifi_update_t;
 
 static const char *const TAG = "local_wifi";
 static SemaphoreHandle_t mutex;
@@ -39,17 +49,23 @@ static esp_netif_t *station;
 static nvs_handle_t nvs;
 static bool have_storage;
 static char lan_code[LAN_ACCESS_CODE_LENGTH + 1];
+static char ap_password[LAN_ACCESS_CODE_LENGTH + 1];
 static wifi_config_t ap_config;
 static local_wifi_status_t view = { .connection = "disabled", .radio_on = true };
 static int64_t retry_at;
 static unsigned sta_failures;
 static unsigned ap_clients;
 static bool sta_attempting;
+static bool sta_started;
+static bool sta_associated;
 static bool disconnect_conflict;
 static bool sta_connected_once;
 static bool desired_radio = true;
 static bool applied_radio = false;
 static const char *radio_change_source = "boot";
+static int64_t usb_deadline;
+static bool usb_attempt;
+static int64_t scan_deadline;
 
 static void sync_ble_scan_locked(void)
 {
@@ -85,6 +101,16 @@ const char *local_wifi_lan_code(void)
     return lan_code;
 }
 
+const char *local_wifi_ap_password(void)
+{
+    return ap_password;
+}
+
+const char *local_wifi_ap_ssid(void)
+{
+    return (const char *)ap_config.ap.ssid;
+}
+
 void local_wifi_status(local_wifi_status_t *status)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
@@ -92,19 +118,77 @@ void local_wifi_status(local_wifi_status_t *status)
     xSemaphoreGive(mutex);
 }
 
+static void finish_usb_locked(const char *failure)
+{
+    if (!usb_deadline) return;
+    if (failure) usb_provision_wifi_fail(failure);
+    usb_deadline = 0;
+    usb_attempt = false;
+}
+
+static void expire_usb_locked(void)
+{
+    if (usb_deadline && esp_timer_get_time() >= usb_deadline) finish_usb_locked("timeout");
+}
+
+void local_wifi_expire_usb(void)
+{
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    expire_usb_locked();
+    xSemaphoreGive(mutex);
+}
+
+static void set_radio_locked(bool enabled, const char *source)
+{
+    if (desired_radio != enabled) {
+        desired_radio = enabled;
+        radio_change_source = source ? source : "system";
+    }
+}
+
 void local_wifi_apply(const local_wifi_settings_t *settings)
 {
-    xQueueOverwrite(updates, settings);
+    const wifi_update_t update = { .settings = *settings };
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    expire_usb_locked();
+    finish_usb_locked("connect_failed");
+    xQueueOverwrite(updates, &update);
+    xSemaphoreGive(mutex);
+}
+
+esp_err_t local_wifi_apply_usb(const local_wifi_settings_t *settings)
+{
+    const wifi_update_t update = { .settings = *settings, .from_usb = true };
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t error = ESP_ERR_INVALID_STATE;
+    if (!usb_deadline) {
+        set_radio_locked(true, "usb");
+        usb_deadline = esp_timer_get_time() + USB_CONNECT_TIMEOUT_US;
+        xQueueOverwrite(updates, &update);
+        error = ESP_OK;
+    }
+    xSemaphoreGive(mutex);
+    return error;
+}
+
+esp_err_t local_wifi_request_scan(void)
+{
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t error = ESP_ERR_INVALID_STATE;
+    if (!scan_deadline) {
+        set_radio_locked(true, "usb");
+        scan_deadline = esp_timer_get_time() + USB_SCAN_WAIT_US;
+        error = ESP_OK;
+    }
+    xSemaphoreGive(mutex);
+    return error;
 }
 
 void local_wifi_set_radio(bool enabled, const char *source)
 {
     if (!mutex) return;
     xSemaphoreTake(mutex, portMAX_DELAY);
-    if (desired_radio != enabled) {
-        desired_radio = enabled;
-        radio_change_source = source ? source : "system";
-    }
+    set_radio_locked(enabled, source);
     xSemaphoreGive(mutex);
 }
 
@@ -119,8 +203,32 @@ bool local_wifi_toggle_radio(const char *source)
     return next;
 }
 
+static const char *usb_disconnect_reason(int reason)
+{
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+        return "not_found";
+    case WIFI_REASON_AUTH_EXPIRE:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        return "auth_failed";
+    default:
+        return "connect_failed";
+    }
+}
+
 static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_STOP)) {
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        sta_started = id == WIFI_EVENT_STA_START;
+        xSemaphoreGive(mutex);
+        return;
+    }
     if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         xSemaphoreTake(mutex, portMAX_DELAY);
         ap_clients++;
@@ -135,6 +243,12 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
     }
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         const wifi_event_sta_connected_t *event = data;
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        if (sta_attempting && event->ssid_len == strlen(view.ssid) &&
+            memcmp(event->ssid, view.ssid, event->ssid_len) == 0) {
+            sta_associated = true;
+        }
+        xSemaphoreGive(mutex);
         ESP_LOGI(TAG, "STA_ASSOCIATED channel=%u", (unsigned)event->channel);
         return;
     }
@@ -144,7 +258,7 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
         uint32_t common_mask = event->ip_info.netmask.addr & inet_addr("255.255.255.0");
         bool overlap = (event->ip_info.ip.addr & common_mask) == (inet_addr(ADMIN_IP) & common_mask);
         xSemaphoreTake(mutex, portMAX_DELAY);
-        if (!applied_radio || !view.ssid[0]) {
+        if (!applied_radio || !sta_associated) {
             xSemaphoreGive(mutex);
             return;
         }
@@ -157,6 +271,9 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
         retry_at = 0;
         sta_attempting = false;
         sync_ble_scan_locked();
+        expire_usb_locked();
+        if (usb_attempt) finish_usb_locked(overlap ? "connect_failed" : NULL);
+        if (!overlap) usb_provision_lan_ready(event->ip_info.ip, view.ssid);
         xSemaphoreGive(mutex);
         if (overlap) {
             ESP_LOGW(TAG, "Router subnet overlaps the management hotspot");
@@ -180,8 +297,11 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
         xSemaphoreGive(mutex);
         return;
     }
+    expire_usb_locked();
+    if (usb_attempt && sta_attempting) finish_usb_locked(usb_disconnect_reason(reason));
     memset(&view.station, 0, sizeof(view.station));
     sta_attempting = false;
+    if (reason >= 0) sta_associated = false;
     if (!applied_radio) {
         view.connection = "radio_off";
         sta_failures = 0;
@@ -196,11 +316,11 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
     xSemaphoreGive(mutex);
 }
 
-static void select_settings(const local_wifi_settings_t *settings, bool saved)
+static bool select_settings_locked(const local_wifi_settings_t *settings, bool saved)
 {
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    bool disconnect = applied_radio && (sta_attempting || view.station.ip.addr);
+    bool disconnect = applied_radio && (sta_attempting || sta_associated);
     sta_attempting = false;
+    sta_associated = false;
     disconnect_conflict = false;
     sta_connected_once = false;
     memset(&view.station, 0, sizeof(view.station));
@@ -216,8 +336,7 @@ static void select_settings(const local_wifi_settings_t *settings, bool saved)
         retry_at = settings->ssid[0] ? esp_timer_get_time() : 0;
     }
     sync_ble_scan_locked();
-    xSemaphoreGive(mutex);
-    if (disconnect) esp_wifi_disconnect();
+    return disconnect;
 }
 
 static void connect_station(const local_wifi_settings_t *settings)
@@ -225,7 +344,7 @@ static void connect_station(const local_wifi_settings_t *settings)
     wifi_config_t config = {
         .sta = {
             .scan_method = WIFI_FAST_SCAN,
-            .threshold = { .authmode = WIFI_AUTH_WPA2_PSK },
+            .threshold = { .authmode = settings->password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN },
             .pmf_cfg = { .capable = true },
         },
     };
@@ -238,6 +357,7 @@ static void connect_station(const local_wifi_settings_t *settings)
     bool timed_out = connect && sta_attempting;
     if (timed_out) {
         sta_attempting = false;
+        sta_associated = false;
         view.connection = "retrying";
         retry_at = now + backoff_us(++sta_failures, -1);
         sync_ble_scan_locked();
@@ -261,6 +381,8 @@ static void connect_station(const local_wifi_settings_t *settings)
     if (err == ESP_OK) return;
     ESP_LOGW(TAG, "STA connect: %s", esp_err_to_name(err));
     xSemaphoreTake(mutex, portMAX_DELAY);
+    expire_usb_locked();
+    if (usb_attempt) finish_usb_locked("connect_failed");
     sta_attempting = false;
     view.connection = "retrying";
     retry_at = esp_timer_get_time() + backoff_us(++sta_failures, -1);
@@ -331,6 +453,11 @@ static bool apply_radio(bool enabled, const char *source, bool have_ssid)
     applied_radio = enabled;
     view.radio_on = enabled;
     sta_attempting = false;
+    sta_associated = false;
+    if (!enabled && !desired_radio) {
+        expire_usb_locked();
+        finish_usb_locked("connect_failed");
+    }
     disconnect_conflict = false;
     memset(&view.station, 0, sizeof(view.station));
     ap_clients = 0;
@@ -346,14 +473,41 @@ static bool apply_radio(bool enabled, const char *source, bool have_ssid)
     return true;
 }
 
+static void scan_station(void)
+{
+    wifi_ap_record_t *records = calloc(SCAN_RECORD_LIMIT, sizeof(*records));
+    if (!records) {
+        usb_provision_scan_done(ESP_ERR_NO_MEM, NULL, 0);
+        return;
+    }
+    const wifi_scan_config_t config = { .show_hidden = false };
+    uint16_t count = SCAN_RECORD_LIMIT;
+    esp_err_t error = esp_wifi_scan_start(&config, true);
+    if (error == ESP_OK) {
+        error = esp_wifi_scan_get_ap_records(&count, records);
+        if (error != ESP_OK) esp_wifi_clear_ap_list();
+    }
+    usb_provision_scan_done(error, records, count);
+}
+
+static bool saved_settings_valid(const local_wifi_settings_t *settings)
+{
+    if (!settings->ssid[0] || settings->ssid[32] || settings->password[64]) return false;
+    size_t length = strlen(settings->password);
+    return length == 0 || (length >= 8 && length <= 63) || local_wifi_valid(settings);
+}
+
 static void station_worker(void *arg)
 {
-    local_wifi_settings_t active = {0}, update;
+    local_wifi_settings_t active = {0};
+    wifi_update_t update;
     size_t size = sizeof(active);
     bool saved = have_storage && nvs_get_blob(nvs, "station", &active, &size) == ESP_OK &&
-        size == sizeof(active) && active.ssid[32] == 0 && active.password[64] == 0 && local_wifi_valid(&active);
+        size == sizeof(active) && saved_settings_valid(&active);
     if (!saved) memset(&active, 0, sizeof(active));
-    select_settings(&active, saved);
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    select_settings_locked(&active, saved);
+    xSemaphoreGive(mutex);
     bool pending_save = false;
     bool reserved = false;
     int64_t radio_retry_at = 0;
@@ -361,20 +515,28 @@ static void station_worker(void *arg)
         vTaskDelay(pdMS_TO_TICKS(50));
         int64_t now = esp_timer_get_time();
         xSemaphoreTake(mutex, portMAX_DELAY);
+        expire_usb_locked();
+        if (scan_deadline && now >= scan_deadline) {
+            scan_deadline = 0;
+            usb_provision_scan_done(ESP_ERR_TIMEOUT, NULL, 0);
+        }
         bool want_radio = desired_radio;
         bool change_radio = want_radio != applied_radio && now >= radio_retry_at;
         const char *source = radio_change_source;
         bool disconnect = disconnect_conflict;
         // Let an active attempt reach its deadline even with hotspot clients.
-        bool pause_for_ap = ap_clients > 0 && !pending_save && !sta_attempting && !view.station.ip.addr;
+        bool pause_for_ap = ap_clients > 0 && !pending_save && !usb_attempt &&
+                            !sta_attempting && !view.station.ip.addr;
         bool connect = applied_radio && active.ssid[0] &&
                        retry_at && retry_at <= now && !pause_for_ap;
         bool save = pending_save && view.station.ip.addr;
         bool joining = sta_attempting;
+        bool scan = scan_deadline && applied_radio && want_radio && sta_started &&
+                    (!sta_attempting || sta_associated) && !disconnect;
+        bool update_pending = uxQueueMessagesWaiting(updates) != 0;
         xSemaphoreGive(mutex);
 
-        bool update_pending = uxQueueMessagesWaiting(updates) != 0;
-        if (!reserved && (change_radio || disconnect || connect || save || update_pending)) {
+        if (!reserved && (change_radio || disconnect || connect || save || update_pending || scan)) {
             reserved = vehicle_operation_try_acquire(VEHICLE_OP_WIFI) == VEHICLE_OP_IDLE;
         }
         if (!reserved) continue;
@@ -392,12 +554,27 @@ static void station_worker(void *arg)
                 joining = false;
                 connect = false;
                 save = false;
+                scan = false;
             }
         }
-        if (xQueueReceive(updates, &update, 0) == pdTRUE) {
-            active = update;
-            memset(&update, 0, sizeof(update));
-            select_settings(&active, false);
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        bool replace = xQueueReceive(updates, &update, 0) == pdTRUE &&
+                       (!update.from_usb || usb_deadline);
+        bool disconnect_old = false;
+        if (replace) {
+            active = update.settings;
+            disconnect_old = select_settings_locked(&active, false);
+            usb_attempt = update.from_usb;
+        }
+        if (scan) {
+            scan = desired_radio && applied_radio && sta_started && !replace &&
+                   (!sta_attempting || sta_associated);
+            if (scan) scan_deadline = 0;
+        }
+        xSemaphoreGive(mutex);
+        memset(&update, 0, sizeof(update));
+        if (replace) {
+            if (disconnect_old) esp_wifi_disconnect();
             pending_save = have_storage && active.ssid[0];
             joining = false;
             connect = false;
@@ -410,7 +587,9 @@ static void station_worker(void *arg)
                 }
             }
         }
-        if (connect) {
+        if (scan) {
+            scan_station();
+        } else if (connect) {
             connect_station(&active);
             joining = true;
         }
@@ -454,7 +633,7 @@ static bool valid_access_code(const char *code, const char *alphabet)
 void local_wifi_start(void)
 {
     mutex = xSemaphoreCreateMutex();
-    updates = xQueueCreate(1, sizeof(local_wifi_settings_t));
+    updates = xQueueCreate(1, sizeof(wifi_update_t));
     ESP_ERROR_CHECK(mutex && updates ? ESP_OK : ESP_ERR_NO_MEM);
     esp_err_t nvs_err = nvs_flash_init();
     have_storage = nvs_err == ESP_OK && nvs_open("qcby_lan", NVS_READWRITE, &nvs) == ESP_OK;
@@ -500,7 +679,8 @@ void local_wifi_start(void)
             persisted = true;
         }
     }
-    memcpy(config.ap.password, secrets.ap_password, LAN_ACCESS_CODE_LENGTH + 1);
+    memcpy(ap_password, secrets.ap_password, sizeof(ap_password));
+    memcpy(config.ap.password, ap_password, sizeof(ap_password));
     memcpy(lan_code, secrets.lan_code, LAN_ACCESS_CODE_LENGTH + 1);
     memset(&secrets, 0, sizeof(secrets));
 
@@ -508,6 +688,8 @@ void local_wifi_start(void)
     station = esp_netif_create_default_wifi_sta();
     ESP_ERROR_CHECK(ap && station ? ESP_OK : ESP_ERR_NO_MEM);
     esp_netif_set_route_prio(station, 5);
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, interface_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_STOP, interface_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, interface_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, interface_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, interface_event, NULL));
@@ -552,7 +734,6 @@ void local_wifi_start(void)
     ESP_ERROR_CHECK(xTaskCreate(boot_button_worker, "boot_btn", 2048, NULL, 3, NULL) == pdPASS ?
                     ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI(TAG, "HOTSPOT_READY ssid=%s password=%s", (const char *)config.ap.ssid, (const char *)config.ap.password);
-    ESP_LOGI(TAG, "LAN_ACCESS user=admin password=%s", lan_code);
     ESP_LOGI(TAG, "BOOT_BTN_READY chip=%s gpio=%d wifi_on=%d",
              CONFIG_IDF_TARGET, (int)BOOT_BUTTON_GPIO, desired_radio ? 1 : 0);
 }
