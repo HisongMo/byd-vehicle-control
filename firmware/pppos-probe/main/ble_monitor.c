@@ -40,8 +40,13 @@
 #define BLE_NVS_VERSION_4 UINT16_C(4)
 #define BLE_VALID_EPOCH_SEC INT64_C(1700000000)
 
-#define BLE_UUID_LINK_LOSS_SVC 0x1803
-#define BLE_UUID_ALERT_LEVEL_CHR 0x2A06
+#define BLE_UUID_HID_SVC 0x1812
+#define BLE_APPEARANCE_GENERIC_HID 0x03C0
+#define BLE_KEY_NAME_PREFIX "QCBY-Key-"
+
+// Flags, complete 16-bit UUID, appearance, and complete local name.
+_Static_assert(3 + 4 + 4 + 2 + (sizeof(BLE_KEY_NAME_PREFIX) - 1) + 6 <= BLE_HS_ADV_MAX_SZ,
+               "BLE key advertising exceeds the legacy payload limit");
 
 void ble_store_config_init(void);
 
@@ -118,13 +123,14 @@ typedef struct {
 } nearby_entry_t;
 
 static const char *const TAG = "ble_monitor";
+static const char apple_discovery_name[] = "Apple 设备（请用配对模式）";
 
 static SemaphoreHandle_t ble_mutex;
 static TaskHandle_t monitor_task;
 static struct ble_npl_event refresh_scan_event, poll_phone_event;
 static nvs_handle_t ble_nvs;
 static bool have_nvs;
-static uint8_t gatt_alert_level;
+static uint16_t hid_report_handle;
 
 static struct {
     bool synced;
@@ -444,7 +450,7 @@ static void record_nearby_locked(const char address[BLE_ADDR_STR_LEN + 1],
             state.nearby[i].rssi = rssi;
             state.nearby[i].seen_ms = now_ms;
             state.nearby[i].addr_type = addr_type;
-            if (name[0] != '\0') {
+            if (name[0] != '\0' && (name != apple_discovery_name || state.nearby[i].name[0] == '\0')) {
                 strlcpy(state.nearby[i].name, name, sizeof(state.nearby[i].name));
             }
             return;
@@ -476,40 +482,149 @@ static void record_nearby_locked(const char address[BLE_ADDR_STR_LEN + 1],
     }
 }
 
-static int gatt_link_loss_access(uint16_t conn_handle, uint16_t attr_handle,
-                                 struct ble_gatt_access_ctxt *ctxt, void *arg)
+static const uint8_t hid_report_map[] = {
+    0x05, 0x0C,       // Usage Page (Consumer)
+    0x09, 0x01,       // Usage (Consumer Control)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, 0x01,       // Report ID (1)
+    0x15, 0x00,       // Logical Minimum (0)
+    0x26, 0xFF, 0x00, // Logical Maximum (255)
+    0x19, 0x00,       // Usage Minimum (0, no control)
+    0x2A, 0xFF, 0x00, // Usage Maximum (255, includes common media controls)
+    0x75, 0x08,       // Report Size (8 bits)
+    0x95, 0x01,       // Report Count (1)
+    0x81, 0x00,       // Input (Data, Array, Absolute)
+    0xC0,             // End Collection
+};
+_Static_assert(sizeof(hid_report_map) == 25, "Unexpected HID report map length");
+
+static int gatt_hid_access(uint16_t conn_handle, uint16_t attr_handle,
+                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     (void)attr_handle;
     (void)arg;
-    xSemaphoreTake(ble_mutex, portMAX_DELAY);
-    bool phone = conn_handle == state.phone_conn_handle;
-    xSemaphoreGive(ble_mutex);
-    if (!phone) return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
-    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        return os_mbuf_append(ctxt->om, &gatt_alert_level, sizeof(gatt_alert_level)) == 0
-               ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    static const uint8_t manufacturer[] = "QCBY";
+    static const uint8_t pnp_id[] = {0x02, 0xE5, 0x02, 0x01, 0x00, 0x01, 0x00};
+    static const uint8_t battery_level[] = {100};
+    static const uint8_t hid_information[] = {0x11, 0x01, 0x00, 0x02};
+    static const uint8_t report_protocol[] = {0x01};
+    static const uint8_t input_report[] = {0x00};
+    static const uint8_t report_reference[] = {0x01, 0x01};
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_DSC) return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+    bool descriptor = ctxt->op == BLE_GATT_ACCESS_OP_READ_DSC;
+    uint16_t uuid = ble_uuid_u16(descriptor ? ctxt->dsc->uuid : ctxt->chr->uuid);
+    if (descriptor || (ctxt->chr->flags & BLE_GATT_CHR_F_READ_ENC) ||
+            uuid == 0x2A4C || uuid == 0x2A4E) {
+        xSemaphoreTake(ble_mutex, portMAX_DELAY);
+        bool phone = state.connected && conn_handle == state.phone_conn_handle;
+        xSemaphoreGive(ble_mutex);
+        if (!phone) return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
     }
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint8_t value;
         uint16_t copied = 0;
-        if (ble_hs_mbuf_to_flat(ctxt->om, &gatt_alert_level, sizeof(gatt_alert_level), &copied) != 0 ||
-                copied != 1) {
+        if (OS_MBUF_PKTLEN(ctxt->om) != sizeof(value) ||
+                ble_hs_mbuf_to_flat(ctxt->om, &value, sizeof(value), &copied) != 0 || copied != sizeof(value)) {
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
-        return 0;
+        // Suspend and Exit Suspend both leave the idle input report unchanged.
+        if (uuid == 0x2A4C) return value <= 1 ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        // This device only implements Report Protocol.
+        if (uuid == 0x2A4E) return value == report_protocol[0] ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
     }
-    return BLE_ATT_ERR_UNLIKELY;
+
+    const uint8_t *value;
+    size_t length;
+    if (descriptor && uuid == 0x2908) {
+        value = report_reference;
+        length = sizeof(report_reference);
+    } else if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        switch (uuid) {
+        case 0x2A29: value = manufacturer;    length = sizeof(manufacturer) - 1; break;
+        case 0x2A50: value = pnp_id;          length = sizeof(pnp_id);          break;
+        case 0x2A19: value = battery_level;   length = sizeof(battery_level);   break;
+        case 0x2A4A: value = hid_information; length = sizeof(hid_information); break;
+        case 0x2A4B: value = hid_report_map;  length = sizeof(hid_report_map);  break;
+        case 0x2A4E: value = report_protocol; length = sizeof(report_protocol); break;
+        case 0x2A4D: value = input_report;    length = sizeof(input_report);    break;
+        default: return BLE_ATT_ERR_READ_NOT_PERMITTED;
+        }
+    } else {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return os_mbuf_append(ctxt->om, value, length) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static const struct ble_gatt_svc_def gatt_services[] = {
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(BLE_UUID_LINK_LOSS_SVC),
+        .uuid = BLE_UUID16_DECLARE(0x180A), // Device Information
         .characteristics = (struct ble_gatt_chr_def[]) {
             {
-                .uuid = BLE_UUID16_DECLARE(BLE_UUID_ALERT_LEVEL_CHR),
-                .access_cb = gatt_link_loss_access,
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
-                         BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC,
+                .uuid = BLE_UUID16_DECLARE(0x2A29), // Manufacturer Name String
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A50), // PnP ID
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ,
+            },
+            { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180F), // Battery
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A19), // Battery Level
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
+            },
+            { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(BLE_UUID_HID_SVC),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4A), // HID Information
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4B), // Report Map
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4C), // HID Control Point
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4E), // Protocol Mode
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4D), // Input Report
+                .access_cb = gatt_hid_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY |
+                         BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC,
+                .val_handle = &hid_report_handle,
+                .descriptors = (struct ble_gatt_dsc_def[]) {
+                    {
+                        .uuid = BLE_UUID16_DECLARE(0x2908), // Report Reference
+                        .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
+                        .access_cb = gatt_hid_access,
+                    },
+                    { 0 },
+                },
             },
             { 0 },
         },
@@ -532,9 +647,9 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         const char *addr_kind = ble_classify_address(event->disc.addr.type, event->disc.addr.val);
 
         char name[BLE_NAME_MAX_LEN + 1] = "";
-        struct ble_hs_adv_fields fields;
-        if (ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data) == 0 &&
-                fields.name != NULL && fields.name_len > 0) {
+        struct ble_hs_adv_fields fields = {0};
+        bool parsed = ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data) == 0;
+        if (parsed && fields.name != NULL && fields.name_len > 0) {
             char raw[BLE_NAME_MAX_LEN + 1];
             size_t copy = fields.name_len < BLE_NAME_MAX_LEN ? fields.name_len : BLE_NAME_MAX_LEN;
             memcpy(raw, fields.name, copy);
@@ -551,8 +666,13 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
                          ble_rpa_matches_irk(event->disc.addr.val, state.config.irk);
         if (state.discovery_active) {
             const char *display_name = name;
-            if (irk_match && name[0] == '\0' && state.config.name[0] != '\0') {
-                display_name = state.config.name;
+            if (name[0] == '\0') {
+                if ((irk_match || direct_match) && state.config.name[0] != '\0') {
+                    display_name = state.config.name;
+                } else if (parsed && fields.mfg_data != NULL && fields.mfg_data_len >= 2 &&
+                           fields.mfg_data[0] == 0x4C && fields.mfg_data[1] == 0x00) {
+                    display_name = apple_discovery_name;
+                }
             }
             record_nearby_locked(address, display_name, irk_match ? "resolved" : addr_kind, rssi, now_ms);
         }
@@ -709,24 +829,29 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
     }
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        uint16_t handle = event->repeat_pairing.conn_handle;
         xSemaphoreTake(ble_mutex, portMAX_DELAY);
-        bool phone = event->repeat_pairing.conn_handle == state.phone_conn_handle;
-        xSemaphoreGive(ble_mutex);
-        if (!phone) return BLE_GAP_REPEAT_PAIRING_IGNORE;
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
-            return BLE_GAP_REPEAT_PAIRING_IGNORE;
-        }
-        char id_addr[BLE_ADDR_STR_LEN + 1];
-        format_ble_addr(desc.peer_id_addr.val, id_addr);
-        xSemaphoreTake(ble_mutex, portMAX_DELAY);
-        bool allow = state.pairing_active || (state.config.address[0] != '\0' &&
-                                             strcmp(state.config.address, id_addr) == 0);
+        bool allow = state.connected && handle == state.phone_conn_handle && state.pairing_active &&
+                     now_mono_ms() < state.pairing_deadline_ms;
         xSemaphoreGive(ble_mutex);
         if (!allow) return BLE_GAP_REPEAT_PAIRING_IGNORE;
-        ble_store_util_delete_peer(&desc.peer_id_addr);
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(handle, &desc) != 0) {
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        int rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "BLE_REPEAT_PAIRING_DELETE_FAILED rc=%d", rc);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        ESP_LOGI(TAG, "BLE_REPEAT_PAIRING_RETRY");
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+    case BLE_GAP_EVENT_MTU:
+        // NimBLE manages the report CCCD and ATT MTU for this idle HID device.
+        return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
         xSemaphoreTake(ble_mutex, portMAX_DELAY);
@@ -959,11 +1084,13 @@ static void apply_adv_mode(adv_mode_t desired, uint8_t own_addr_type)
     }
 
     struct ble_hs_adv_fields fields = {0};
-    ble_uuid16_t uuids[] = { BLE_UUID16_INIT(BLE_UUID_LINK_LOSS_SVC) };
+    ble_uuid16_t uuids[] = { BLE_UUID16_INIT(BLE_UUID_HID_SVC) };
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.uuids16 = uuids;
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
+    fields.appearance = BLE_APPEARANCE_GENERIC_HID;
+    fields.appearance_is_present = 1;
     fields.name = (uint8_t *)state.key_name;
     fields.name_len = strlen(state.key_name);
     fields.name_is_complete = 1;
@@ -1272,7 +1399,7 @@ void ble_monitor_start(void)
 
     uint8_t mac[6] = {0};
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_BT));
-    snprintf(state.key_name, sizeof(state.key_name), "QCBY-Key-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    snprintf(state.key_name, sizeof(state.key_name), BLE_KEY_NAME_PREFIX "%02X%02X%02X", mac[3], mac[4], mac[5]);
 
     esp_err_t nvs_err = nvs_flash_init();
     have_nvs = (nvs_err == ESP_OK) && (nvs_open("qcby_ble", NVS_READWRITE, &ble_nvs) == ESP_OK);
@@ -1306,7 +1433,7 @@ void ble_monitor_start(void)
     ESP_ERROR_CHECK(ble_gatts_count_cfg(gatt_services) == 0 ? ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(ble_gatts_add_svcs(gatt_services) == 0 ? ESP_OK : ESP_FAIL);
     ble_svc_gap_device_name_set(state.key_name);
-    ble_svc_gap_device_appearance_set(0x0200); // Generic Keyring / Tag
+    ble_svc_gap_device_appearance_set(BLE_APPEARANCE_GENERIC_HID);
     ble_store_config_init();
     ble_npl_event_init(&refresh_scan_event, refresh_radio_scan_on_host, NULL);
     ble_npl_event_init(&poll_phone_event, poll_phone_on_host, NULL);

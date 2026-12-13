@@ -239,7 +239,7 @@
           <div class="ble-head">
             <div>
               <p class="ble-name" id="ble-bound-name">未绑定设备</p>
-              <p class="label" id="ble-bound-addr">点击下方「开启手机配对」或在扫描列表中绑定设备</p>
+              <p class="label" id="ble-bound-addr">点击下方「开启配对模式」或在扫描列表中绑定设备</p>
             </div>
             <button type="button" id="ble-unbind" class="secondary sm" hidden>解除绑定</button>
           </div>
@@ -252,10 +252,11 @@
         </div>
 
         <div class="actions">
-          <button type="button" id="ble-pair" disabled>开启手机配对</button>
+          <button type="button" id="ble-pair" disabled>开启配对模式</button>
           <button type="button" id="ble-scan" class="secondary" disabled>扫描附近</button>
           <span class="label" id="ble-scan-detail">尚未扫描</span>
         </div>
+        <p class="note" id="ble-pair-hint">iPhone 和现代 Android 手机会轮换蓝牙 MAC 地址，iPhone 通常也不会在扫描中显示名称。请点击「开启配对模式」，然后在 iPhone「设置 → 蓝牙」中选择 QCBY-Key-XXXXXX 配对。如果已在 iPhone 上忽略此设备，请重新开启配对模式后再配对。</p>
         <p class="pair-banner" id="ble-pair-note" hidden></p>
         <div class="ble-list" id="ble-list"></div>
 
@@ -816,7 +817,7 @@
           bound.className = 'pill';
           bound.textContent = '已绑定';
           meta.append(bound);
-        } else {
+        } else if (dev.name !== 'Apple 设备（请用配对模式）') {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'secondary sm';
@@ -882,7 +883,7 @@
       }
       byId('ble-bound-addr').textContent = bleBoundAddress
         ? tags.join(' · ')
-        : '点击下方「开启手机配对」或在扫描列表中绑定设备';
+        : '点击下方「开启配对模式」或在扫描列表中绑定设备';
       byId('ble-unbind').hidden = !bleBoundAddress;
       byId('ble-rssi').textContent = rssiStr;
 
@@ -908,7 +909,7 @@
         pairNote.textContent = '请在手机「设置 → 蓝牙」中搜索并配对 ' + (bleKeyName || 'QCBY-Key') +
           '，弹出提示时点「配对」即可自动保存 IRK 并识别随机 MAC。';
       } else {
-        pairBtn.textContent = ble.hasIrk ? '重新配对手机' : '开启手机配对';
+        pairBtn.textContent = '开启配对模式';
         if (ble.pairState === 'paired' && bleBoundAddress) {
           pairNote.hidden = false;
           pairNote.textContent = '手机配对成功，开发板已记住 IRK（' + (bleKeyName || 'QCBY-Key') + '）。';
@@ -917,7 +918,7 @@
           pairNote.textContent = '配对设置保存失败，请重试。';
         } else if (ble.pairState === 'timeout') {
           pairNote.hidden = false;
-          pairNote.textContent = '配对窗口已超时关闭，如需绑定请重新点击「开启手机配对」。';
+          pairNote.textContent = '配对窗口已超时关闭，如需绑定请重新点击「开启配对模式」。';
         } else {
           pairNote.hidden = true;
           pairNote.textContent = '';
