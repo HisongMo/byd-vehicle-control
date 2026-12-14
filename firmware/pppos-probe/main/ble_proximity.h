@@ -7,17 +7,39 @@
 #define BLE_ADDR_STR_LEN 17
 #define BLE_NAME_MAX_LEN 64
 #define BLE_IRK_LEN 16
+#define BLE_MAX_BOUND_DEVICES 4
+
+typedef struct {
+    char mac[BLE_ADDR_STR_LEN + 1];
+    char name[BLE_NAME_MAX_LEN + 1];
+    uint8_t irk[BLE_IRK_LEN];
+    uint8_t has_irk;
+} ble_binding_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version, count;
+    ble_binding_t slots[BLE_MAX_BOUND_DEVICES];
+} ble_devices_t;
 
 typedef struct {
     uint32_t config_session;
     uint32_t presence_session;
+    uint32_t near_generation;
+    bool signal_loss;
+    bool lock;
+    uint8_t device;
     int64_t deadline_us;
+    uint8_t power_cmd; // Zero skips the pre-lock step.
+    uint8_t window_cmd; // Zero skips the post-lock step.
 } ble_auto_request_t;
 
 #define BLE_DEFAULT_NEAR (-60)
 #define BLE_DEFAULT_FAR (-82)
 #define BLE_DEFAULT_COOLDOWN_SEC 30
 #define BLE_DEFAULT_SIGNAL_TIMEOUT_SEC 45
+#define BLE_SIGNAL_TIMEOUT_MIN_SEC 8
+#define BLE_SIGNAL_TIMEOUT_MAX_SEC 300
 #define BLE_DEFAULT_NEAR_SAMPLES 1
 #define BLE_NEAR_SAMPLES_MIN 1
 #define BLE_NEAR_SAMPLES_MAX 3
@@ -43,6 +65,10 @@ typedef struct {
     bool auto_unlock;
     bool auto_lock;
     bool dry_run;
+    bool auto_lock_power_off;
+    bool auto_lock_close_windows;
+    uint8_t power_off_cmd;
+    uint8_t close_window_cmd;
     int near;
     int far;
     int cooldown_seconds;
@@ -69,6 +95,20 @@ typedef struct {
     int64_t started_at_ms;
     int64_t seen_at_ms;
 } ble_scan_recovery_t;
+
+typedef struct {
+    // Opposite candidates are mutually exclusive. samples/since_ms count
+    // consecutive packets and the first packet time for the active zone.
+    ble_proximity_logic_t logic;
+    bool visible;
+    int rssi;
+    int64_t last_seen_ms, timeout_base_ms;
+} ble_presence_t;
+
+int ble_device_find(const ble_devices_t *list, const char *mac, const uint8_t *irk);
+int ble_device_put(ble_devices_t *list, const char *mac, const char *name, const uint8_t *irk);
+void ble_presence_observe(ble_presence_t *p, const ble_automation_config_t *cfg, int rssi, int64_t now);
+bool ble_any_near(const ble_presence_t *phones, unsigned count);
 
 void ble_automation_config_defaults(ble_automation_config_t *config);
 bool ble_automation_enabled(const ble_automation_config_t *config);

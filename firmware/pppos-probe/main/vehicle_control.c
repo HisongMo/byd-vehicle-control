@@ -7,6 +7,7 @@
 
 #include "ble_monitor.h"
 #include "byd_legacy_table.h"
+#include "byd_ble_dk.h"
 #include "cJSON.h"
 #include "esp_timer.h"
 #include "event_log.h"
@@ -36,7 +37,7 @@ static struct {
 typedef struct {
     const char *action;
     const char *label;
-    uint8_t cmd;
+    byd_command_t cmd;
 } control_action_t;
 
 static const control_action_t actions[] = {
@@ -67,7 +68,9 @@ static const char *action_label(const char *action)
 
 static bool auto_valid(const vehicle_command_t *command, const char **reason)
 {
-    return !command->automatic.presence_session || ble_monitor_can_submit_auto(&command->automatic, command->action, reason);
+    const ble_auto_request_t *request = &command->automatic;
+    if (!request->presence_session && !request->signal_loss) return true;
+    return ble_monitor_can_submit_auto(request, command->action, reason);
 }
 
 static void report_result(const vehicle_command_t *command, const char *channel,
@@ -75,7 +78,7 @@ static void report_result(const vehicle_command_t *command, const char *channel,
 {
     const char *source = command->automatic.presence_session ? "自动" : "手动";
     char level = strcmp(state, "confirmed") == 0 ? 'I' : 'W';
-    // The BLE executor already persists each failed attempt with its stage diagnostics.
+    // Keep the router warning in RAM when reporting a BLE failure.
     if (level == 'W' && strcmp(channel, "ble") == 0) {
         event_log_add("ctrl", level, "%s%s [ble] %s (%s)", source, action_label(command->action), state, reason);
     } else if (strcmp(channel, "ble") == 0) {
@@ -127,20 +130,28 @@ static void route(const vehicle_command_t *command)
 
     byd_legacy_config_status_t legacy;
     byd_legacy_get_config(&legacy);
-    const bool attempt_ble = legacy.mode != BYD_CLOUD_ONLY && legacy.ready;
+    byd_key_family_t family = byd_key_active(&legacy);
+    byd_legacy_mode_t mode = byd_key_control_mode(family, legacy.mode);
+    const bool attempt_ble = mode != BYD_CLOUD_ONLY && (family == BYD_KEY_DK || legacy.ready);
     const char *channel = "";
     if (attempt_ble) {
         channel = "ble";
         local_admin_control_channel(channel);
         local_admin_control_update("ble_running", "", true);
         uint8_t reject_code = 0;
-        byd_ble_result_t result = byd_legacy_execute(action->cmd,
-                                                   command->automatic.presence_session ? &command->automatic : NULL,
-                                                   command->action,
-                                                   &reason, &reject_code);
+        const ble_auto_request_t *automatic = command->automatic.presence_session ? &command->automatic : NULL;
+        bool sequence = automatic && action->cmd == BYD_CMD_LOCK &&
+                        (automatic->power_cmd || automatic->window_cmd);
+        byd_ble_result_t result = sequence ?
+            byd_ble_auto_lock(family, automatic, &reason, &reject_code) :
+            family == BYD_KEY_DK ?
+            byd_ble_dk_execute(action->cmd, automatic, command->action, &reason, &reject_code) :
+            byd_legacy_execute(action->cmd, automatic, command->action, &reason, &reject_code);
         switch (result) {
         case BLE_CTRL_OK:
-            report_result(command, channel, "confirmed", reason);
+            // sequence_step already persisted the primary lock receipt.
+            if (sequence) local_admin_control_update("confirmed", reason, false);
+            else report_result(command, channel, "confirmed", reason);
             return;
         case BLE_CTRL_TX_NO_ACK:
             report_result(command, channel, "unknown", reason);
@@ -155,12 +166,12 @@ static void route(const vehicle_command_t *command)
             return;
         case BLE_CTRL_FAIL_BEFORE_TX:
 #if CONFIG_QCBY_ENABLE_4G_MODEM
-            if (byd_legacy_may_fallback(legacy.mode, result)) break;
+            if (byd_legacy_may_fallback(mode, result)) break;
 #endif
             report_result(command, channel, "not_sent", reason);
             return;
         }
-    } else if (legacy.mode == BYD_BLE_ONLY) {
+    } else if (mode == BYD_BLE_ONLY) {
         report_result(command, "", "not_sent", "ble_not_ready");
         return;
     }
@@ -171,14 +182,14 @@ static void route(const vehicle_command_t *command)
         report_result(command, channel, "not_sent", attempt_ble ? reason : cloud_error);
         return;
     }
-    if (!attempt_ble && legacy.mode == BYD_BLE_FIRST) {
+    if (!attempt_ble && mode == BYD_BLE_FIRST) {
         event_log_add("ctrl", 'I', "老钥匙蓝牙未就绪，准备使用 4G");
     }
     if (attempt_ble && !auto_valid(command, &reason)) {
         report_result(command, channel, "not_sent", reason);
         return;
     }
-    const char *next = legacy.mode == BYD_CLOUD_ONLY ? "cloud" : "cloud_fallback";
+    const char *next = mode == BYD_CLOUD_ONLY ? "cloud" : "cloud_fallback";
     if (!queue_cloud(command, next)) report_result(command, channel, "not_sent", "device_offline");
 #else
     report_result(command, channel, "not_sent", VEHICLE_MODEM_DISABLED_REASON);
@@ -201,7 +212,7 @@ void vehicle_control_start(void)
     cloud_mutex = xSemaphoreCreateMutex();
     configASSERT(cloud_mutex);
 #endif
-    ESP_ERROR_CHECK(xTaskCreate(control_worker, "vehicle_ctrl", 4096, NULL, 4, &executor) == pdPASS ?
+    ESP_ERROR_CHECK(xTaskCreate(control_worker, "vehicle_ctrl", 5120, NULL, 4, &executor) == pdPASS ?
                     ESP_OK : ESP_ERR_NO_MEM);
     vehicle_control_wake();
 }
@@ -326,7 +337,8 @@ bool vehicle_control_service(esp_netif_t *ppp)
         const char *cancel_reason = local_admin_cloud_error(tracking.command.token_revision);
         if (now >= tracking.command.queue_deadline_us) cancel_reason = "queue_expired";
         byd_legacy_mode_t expected_mode = strcmp(tracking.channel, "cloud") == 0 ? BYD_CLOUD_ONLY : BYD_BLE_FIRST;
-        if (legacy.mode != expected_mode) {
+        byd_key_family_t family = byd_key_active(&legacy);
+        if (byd_key_control_mode(family, legacy.mode) != expected_mode) {
             cancel_reason = "mode_changed";
         }
         if (cancel_reason || !auto_valid(&tracking.command, &cancel_reason)) {
@@ -336,8 +348,8 @@ bool vehicle_control_service(esp_netif_t *ppp)
         local_admin_control_channel(tracking.channel);
         local_admin_control_update("submitting", "", true);
         if (strcmp(tracking.channel, "cloud_fallback") == 0) {
-            event_log_add_critical("ctrl", 'I', "老钥匙蓝牙未发送，转 4G 执行%s",
-                                   action_label(tracking.command.action));
+            event_log_add_critical("ctrl", 'I', "%s蓝牙未发送，转 4G 执行%s",
+                                   family == BYD_KEY_DK ? "新钥匙" : "老钥匙", action_label(tracking.command.action));
         }
         tracking.active = true;
         tracking.transport_failures = 0;

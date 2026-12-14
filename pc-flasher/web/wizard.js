@@ -4,7 +4,8 @@ const $ = id => document.getElementById(id);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const state = {step: 1, busy: false, refreshing: false, closed: false, bundles: [],
   port: "", board: null, chip: "", bundle: "", autoTried: new Set(), ssid: "", result: null,
-  lanUser: "admin", qrPoll: null, qrApplied: false, fromStep4: false};
+  lanUser: "admin", qrPoll: null, qrApplied: false, fromStep4: false, dkMaterial: null,
+  dkBoard: null};
 
 async function api(path, body) {
   const options = {cache: "no-store", mode: "same-origin"};
@@ -36,7 +37,7 @@ function updateControls() {
   for (const id of ["ports", "refresh", "shutdown", "seed", "erase", "skip-flash", "back-flash",
     "back-wifi", "retry-usb", "open-online", "online-to-qr", "copy-online-code", "scan", "write-wifi",
     "open-admin", "back-done", "goto-qr", "goto-qr-direct", "qr-start", "qr-cancel", "push-key",
-    "back-qr", "copy-user"]) {
+    "back-qr", "copy-user", "key-family", "test-dk-auth"]) {
     if ($(id)) $(id).disabled = locked;
   }
   for (const id of ["detect", "skip-connect"]) $(id).disabled = locked || !selected;
@@ -341,7 +342,7 @@ function stopQrPoll() {
 
 function openQrStep(fromStep4) {
   state.fromStep4 = fromStep4;
-  $("push-result").hidden = true;
+  clearPushResult();
   if (fromStep4 && state.result) {
     $("key-hotspot").checked = false;
     $("key-board-ip").value = state.result.ip || "";
@@ -351,6 +352,50 @@ function openQrStep(fromStep4) {
   }
   updateControls();
   step(5);
+}
+
+function clearPushResult() {
+  $("push-result").hidden = true;
+  $("dk-followup").hidden = true;
+  $("dk-test-result").hidden = true;
+  $("open-dk-admin").removeAttribute("href");
+  state.dkBoard = null;
+}
+
+function showKeyFamily(family) {
+  const isDk = family === "dk";
+  $("key-family").value = family;
+  $("key-family-tag").textContent = isDk ? "新钥匙 (DK)" : "老钥匙 (Legacy)";
+  $("key-heading").textContent = isDk ? "核对新钥匙与目标开发板" : "核对老钥匙三要素与目标开发板";
+  $("legacy-key-fields").hidden = $("legacy-key-fields").disabled = isDk;
+  $("dk-key-fields").hidden = $("dk-key-fields").disabled = !isDk;
+  $("legacy-ble-option").hidden = isDk;
+  $("push-key").textContent = isDk ? "一键写入新钥匙到开发板（无需 bydseed.bin）" : "一键写入开发板并验证 ✓";
+  clearPushResult();
+}
+
+function renderDkKeyStatus() {
+  const material = state.dkMaterial;
+  const manualKey = $("dk-key").value.trim();
+  $("dk-key-status").textContent = manualKey ? "将写入手动填写的 DK 密钥"
+    : material ? `DK 密钥已获取（${material.dkHexLen / 2} 字节 / ${material.dkHexLen} hex）` : "DK 密钥待填写";
+  $("dk-key").required = !material;
+  $("dk-slot-warning").hidden = !(material && material.keySlot == null && !$("dk-key-slot").value.trim());
+  const expiry = material?.expireTime ? new Date(material.expireTime) : null;
+  const expiryText = expiry && Number.isFinite(expiry.getTime()) ? expiry.toLocaleString() : material?.expireTimeText;
+  $("dk-expiry").hidden = !expiryText || !!manualKey;
+  $("dk-expiry").textContent = expiryText ? `有效期至 ${expiryText}` : "";
+}
+
+function applyDkMaterial(material) {
+  state.dkMaterial = material.dk ? material : null;
+  $("key-mac").value = material.carMac || "";
+  $("dk-key-slot").value = material.keySlot ?? "";
+  $("dk-address-type").value = "0";
+  $("dk-key").value = "";
+  $("dk-manual").open = !state.dkMaterial;
+  showKeyFamily("dk");
+  renderDkKeyStatus();
 }
 
 function renderPhoneCands(cands) {
@@ -391,20 +436,25 @@ function renderQrState(snap) {
     success: "已获取钥匙", error: "扫码异常"
   })[snap.state] || "等待扫码";
 
-  if (snap.state === "success" && snap.material && !state.qrApplied) {
+  const m = snap.material;
+  const family = m?.keyFamily || m?.family;
+  if (family === "dk_unissued") tag.textContent = "新钥匙未下发";
+  $("qr-diagnostics").hidden = !m?.diagnostics;
+  $("qr-diagnostics-json").textContent = m?.diagnostics ? JSON.stringify(m.diagnostics, null, 2) : "";
+  if (m && !state.qrApplied) {
     state.qrApplied = true;
     stopQrPoll();
-    const m = snap.material;
-    if (m.carMac) $("key-mac").value = m.carMac;
-    if (m.ownerPhone) $("key-phone").value = m.ownerPhone;
-    if (m.password28Hex) $("key-pwd").value = m.password28Hex;
-    renderPhoneCands(m.phoneCandidates || []);
-    if (m.family === "dk" && !m.password28Hex) {
-      message("云端仅返回新钥匙（DK）且无老钥匙蓝牙密码，当前 ESP32 仅支持老钥匙直连。", true);
-    } else if (!m.ownerPhone) {
-      message("已回填车机 MAC 与蓝牙密码；请手动补填 11 位车主手机号后写入开发板。");
-    } else {
-      message("扫码成功！已自动回填老钥匙三要素，点击下方按钮即可一键写入开发板。");
+    if (family === "dk" || family === "dk_unissued") {
+      applyDkMaterial(m);
+    } else if (family === "legacy") {
+      showKeyFamily("legacy");
+      if (m.carMac) $("key-mac").value = m.carMac;
+      if (m.ownerPhone) $("key-phone").value = m.ownerPhone;
+      if (m.password28Hex) $("key-pwd").value = m.password28Hex;
+      renderPhoneCands(m.phoneCandidates || []);
+      message(m.ownerPhone
+        ? "扫码成功！已自动回填老钥匙三要素，点击下方按钮即可一键写入开发板。"
+        : "已回填车机 MAC 与蓝牙密码；请手动补填 11 位车主手机号后写入开发板。");
     }
   } else if (snap.state === "error" || snap.state === "idle") {
     stopQrPoll();
@@ -412,19 +462,32 @@ function renderQrState(snap) {
 }
 
 async function startQr() {
+  stopQrPoll();
   state.qrApplied = false;
-  $("push-result").hidden = true;
+  clearPushResult();
+  $("qr-diagnostics").open = false;
+  if (state.dkMaterial) {
+    state.dkMaterial = null;
+    $("dk-manual").open = true;
+    renderDkKeyStatus();
+  }
   const snap = await api("qr/start", {});
   renderQrState(snap);
-  stopQrPoll();
-  state.qrPoll = setInterval(async () => {
+  if (snap.material || snap.state === "error" || snap.state === "idle") return;
+  let pending = false;
+  const poll = setInterval(async () => {
+    if (pending) return;
+    pending = true;
     try {
       const cur = await api("qr/status");
-      renderQrState(cur);
+      if (state.qrPoll === poll) renderQrState(cur);
     } catch {
-      stopQrPoll();
+      if (state.qrPoll === poll) stopQrPoll();
+    } finally {
+      pending = false;
     }
   }, 1200);
+  state.qrPoll = poll;
 }
 
 async function cancelQr() {
@@ -434,12 +497,32 @@ async function cancelQr() {
 }
 
 async function pushKey() {
+  clearPushResult();
   const ip = $("key-hotspot").checked ? "192.168.4.1" : $("key-board-ip").value.trim();
   const lanCode = $("key-hotspot").checked ? "" : $("key-board-code").value.trim();
+  const carMac = $("key-mac").value.trim();
+  if ($("key-family").value === "dk") {
+    const manualKey = $("dk-key").value.trim();
+    const material = manualKey ? null : state.dkMaterial;
+    const res = await api("board/push-key", {
+      ip, lanCode, carMac, keyFamily: "dk",
+      carAddrType: Number($("dk-address-type").value),
+      keySlot: $("dk-key-slot").value.trim(),
+      dk: manualKey || material?.dk || "",
+      protocol: material?.protocol ?? 1,
+      expireTime: material?.expireTime ?? null,
+    });
+    $("push-result").textContent = `新钥匙已写入开发板并启用。 ${res.message}`;
+    $("push-result").hidden = false;
+    state.dkBoard = {ip, lanCode};
+    $("open-dk-admin").href = `http://${ip}/`;
+    $("dk-followup").hidden = false;
+    return;
+  }
   const res = await api("board/push-key", {
     ip,
     lanCode,
-    carMac: $("key-mac").value.trim(),
+    carMac,
     ownerPhone: $("key-phone").value.trim(),
     password28Hex: $("key-pwd").value.trim(),
     bleOnly: $("key-ble-only").checked,
@@ -449,6 +532,25 @@ async function pushKey() {
   box.textContent = `老钥匙已写入开发板并验证就绪！模式：${res.mode}${seedHint}`;
   box.hidden = false;
   message("老钥匙已成功写入开发板并校验通过，可以拿到车上无感解锁了！");
+}
+
+async function testDkAuth() {
+  const board = state.dkBoard;
+  if (!board) return;
+  const result = $("dk-test-result");
+  result.classList.remove("error");
+  result.textContent = "正在测试新钥匙鉴权…";
+  result.hidden = false;
+  try {
+    const res = await api("board/test-dk-auth", board);
+    const elapsed = Number.isFinite(res.elapsedMs) ? ` · ${res.elapsedMs} ms` : "";
+    const detail = [res.stage, res.message].filter(Boolean).join(" · ");
+    result.textContent = `${res.ok ? "新钥匙鉴权通过" : "新钥匙鉴权失败"}${detail ? `（${detail}${elapsed}）` : ""}`;
+    result.classList.toggle("error", !res.ok);
+  } catch (error) {
+    result.textContent = error.message;
+    result.classList.add("error");
+  }
 }
 
 async function copyText(text, fallbackEl, label) {
@@ -523,12 +625,20 @@ button("goto-qr", () => openQrStep(true));
 button("goto-qr-direct", () => openQrStep(false));
 button("qr-start", startQr);
 button("qr-cancel", cancelQr);
+button("test-dk-auth", testDkAuth);
+button("copy-qr-diagnostics", () => copyText($("qr-diagnostics-json").textContent, $("qr-diagnostics-json"), "脱敏诊断信息"));
 button("back-qr", async () => {
   await cancelQr();
   if (state.fromStep4 && state.result) step(4);
   else await back();
 });
 $("key-hotspot").addEventListener("change", updateControls);
+$("key-family").addEventListener("change", () => showKeyFamily($("key-family").value));
+$("dk-key").addEventListener("input", renderDkKeyStatus);
+$("dk-key-slot").addEventListener("input", renderDkKeyStatus);
+$("key-form").addEventListener("input", () => {
+  if (state.dkBoard) clearPushResult();
+});
 $("show-key-pwd").addEventListener("click", () => {
   const show = $("key-pwd").type === "password";
   $("key-pwd").type = show ? "text" : "password";
@@ -548,6 +658,9 @@ button("shutdown", async () => {
   state.closed = true;
   clearPassword();
   $("key-pwd").value = "";
+  $("dk-key").value = "";
+  state.dkMaterial = null;
+  clearPushResult();
   $("key-board-code").value = "";
   state.result = null;
   state.board = null;

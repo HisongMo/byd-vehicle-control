@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define EVENT_LOG_CAPACITY 80
+#define EVENT_LOG_CAPACITY 120
 #define EVENT_LOG_PERSIST_CAPACITY 20
 #define EVENT_LOG_ERROR_PERSIST_CAPACITY 15
 #define EVENT_LOG_TAG_MAX 10

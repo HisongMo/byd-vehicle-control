@@ -401,12 +401,12 @@ static uint32_t read_le32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-esp_err_t byd_legacy_open_key(byd_legacy_key_t *key)
+esp_err_t byd_legacy_open_key(byd_legacy_key_t *key, bool manual_probe)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (!in_use && !updating && selftest_ok && has_seed && has_car(&config) && has_uid(&config) &&
-            config.has_pwd && config.mode != BYD_CLOUD_ONLY) {
+            config.has_pwd && (manual_probe || config.mode != BYD_CLOUD_ONLY)) {
         uint8_t head[BYD_SEED_HEADER];
         err = esp_partition_read(partition, 0, head, sizeof(head));
         if (err == ESP_OK && memcmp(head, seed_magic, MAGIC_LEN) != 0) {

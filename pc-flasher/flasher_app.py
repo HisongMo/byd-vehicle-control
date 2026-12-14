@@ -14,7 +14,8 @@ from bundles import FirmwareBundles, ManifestError, RESOURCE_ROOT
 try:
     from hardware import (EspTool, OperationError, PortAnchor, UsbSetup, available_ports,
                           describe_port, encode_wifi, open_admin)
-    from watch_qr import WatchQrSessionManager, push_legacy_key_to_board
+    from watch_qr import (WatchQrSessionManager, _board_request, normalize_dk, normalize_dk_mac,
+                          parse_expire_ms, parse_uint, push_legacy_key_to_board)
 except ImportError as error:
     DEPENDENCY_ERROR = error
 else:
@@ -226,7 +227,58 @@ class Wizard:
     def qr_cancel(self, _body):
         return self.qr.cancel()
 
+    @staticmethod
+    def dk_board_request(body, path, payload, timeout):
+        ip, lan_code = body.get("ip", ""), body.get("lanCode", "")
+        if not isinstance(ip, str) or not isinstance(lan_code, str):
+            raise OperationError("请检查开发板地址和局域网访问口令。")
+        try:
+            return _board_request(ip, path, lan_code, method="POST", body=payload,
+                                  content_type="application/json", timeout=timeout)
+        except ValueError as error:
+            raise OperationError(str(error), 400) from error
+        except RuntimeError as error:
+            raise OperationError("开发板 DK 请求失败。请检查连接、访问口令和固件是否支持新钥匙。", 502) from error
+
+    def push_dk(self, body):
+        mac = normalize_dk_mac(body.get("carMac"))
+        if not mac:
+            raise OperationError("车机 MAC 格式无效，请输入 12 位十六进制字符。")
+        dk = normalize_dk(body.get("dk"))
+        if not dk:
+            raise OperationError("请输入 2 至 64 位十六进制 DK 密钥，字符数须为偶数。")
+        slot = parse_uint(body.get("keySlot"), 255)
+        if slot is None:
+            raise OperationError("请输入 0 至 255 的密钥槽位。")
+        addr_type = parse_uint(body.get("carAddrType", 0), 1)
+        if addr_type is None:
+            raise OperationError("车机地址类型须为公开（0）或随机（1）。")
+        protocol = parse_uint(body.get("protocol", 1), 255)
+        if protocol is None:
+            raise OperationError("新钥匙协议编号须为 0 至 255 的整数。")
+        payload = json.dumps({
+            "carMac": mac, "carAddrType": addr_type, "keySlot": slot, "dk": dk,
+            "protocol": protocol, "expireTime": parse_expire_ms(body.get("expireTime")), "activate": True,
+        }).encode("ascii")
+        result = self.dk_board_request(body, "/api/dk/config", payload, 15.0)
+        if (result.get("configured") is not True or result.get("ready") is not True
+                or result.get("active", True) is not True or result.get("keyFamily", "dk") != "dk"):
+            raise OperationError("开发板未确认新钥匙已写入并启用，请检查开发板状态。", 502)
+        return {"ok": True, "keyFamily": "dk", "configured": True, "ready": True,
+                "seedSkipped": True, "message": "新钥匙无需上传 bydseed.bin"}
+
+    def test_dk_auth(self, body):
+        result = self.dk_board_request(body, "/api/dk/test-auth", b"", 35.0)
+        if type(result.get("ok")) is not bool or not isinstance(result.get("stage"), str):
+            raise OperationError("开发板未返回有效的新钥匙鉴权结果。", 502)
+        return {key: result[key] for key in ("ok", "stage", "message", "status", "elapsedMs") if key in result}
+
     def push_key(self, body):
+        family = body.get("keyFamily", "legacy")
+        if family == "dk":
+            return self.push_dk(body)
+        if family != "legacy":
+            raise OperationError("请选择老钥匙或新钥匙（DK）。")
         ip = body.get("ip", "")
         lan_code = body.get("lanCode", "")
         car_mac = body.get("carMac", "")
@@ -347,7 +399,8 @@ class WizardHandler(BaseHTTPRequestHandler):
         actions = {"/api/detect": wizard.detect, "/api/flash": wizard.flash, "/api/usb/hello": wizard.hello,
                    "/api/usb/wifi-scan": wizard.scan, "/api/usb/wifi-set": wizard.wifi_set,
                    "/api/open-url": wizard.open_url, "/api/qr/start": wizard.qr_start,
-                   "/api/qr/cancel": wizard.qr_cancel, "/api/board/push-key": wizard.push_key}
+                   "/api/qr/cancel": wizard.qr_cancel, "/api/board/push-key": wizard.push_key,
+                   "/api/board/test-dk-auth": wizard.test_dk_auth}
         try:
             body = self._body()
             if self.path == "/api/shutdown":

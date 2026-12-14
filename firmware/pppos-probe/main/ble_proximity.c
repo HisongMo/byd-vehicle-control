@@ -8,6 +8,8 @@
 void ble_automation_config_defaults(ble_automation_config_t *config)
 {
     memset(config, 0, sizeof(*config));
+    config->power_off_cmd = 0x08;
+    config->close_window_cmd = 0x0c;
     config->near = BLE_DEFAULT_NEAR;
     config->far = BLE_DEFAULT_FAR;
     config->cooldown_seconds = BLE_DEFAULT_COOLDOWN_SEC;
@@ -90,12 +92,39 @@ void ble_sanitize_name(const char *input, char output[BLE_NAME_MAX_LEN + 1], boo
     }
 }
 
+int ble_device_find(const ble_devices_t *list, const char *mac, const uint8_t *irk)
+{
+    for (int i = 0; i < list->count; ++i) {
+        const ble_binding_t *d = &list->slots[i];
+        if (!strcmp(mac, d->mac) || (irk && d->has_irk && !memcmp(irk, d->irk, BLE_IRK_LEN))) return i;
+    }
+    return -1;
+}
+
+int ble_device_put(ble_devices_t *list, const char *mac, const char *name, const uint8_t *irk)
+{
+    int i = ble_device_find(list, mac, irk);
+    if (i < 0) {
+        if (list->count >= BLE_MAX_BOUND_DEVICES) return -1;
+        i = list->count++;
+    }
+    ble_binding_t *d = &list->slots[i];
+    memcpy(d->mac, mac, sizeof(d->mac));
+    if (name || !d->name[0]) ble_sanitize_name(name ? name : "已配对手机", d->name, true);
+    if (irk) {
+        memcpy(d->irk, irk, BLE_IRK_LEN);
+        d->has_irk = 1;
+    }
+    return i;
+}
+
 bool ble_validate_thresholds(int near, int far, int cooldown_seconds,
                              int signal_timeout_seconds, int near_samples)
 {
     return near >= -100 && near <= -20 && far >= -110 && far < near &&
            cooldown_seconds >= 5 && cooldown_seconds <= 3600 &&
-           signal_timeout_seconds >= 12 && signal_timeout_seconds <= 300 &&
+           signal_timeout_seconds >= BLE_SIGNAL_TIMEOUT_MIN_SEC &&
+           signal_timeout_seconds <= BLE_SIGNAL_TIMEOUT_MAX_SEC &&
            near_samples >= BLE_NEAR_SAMPLES_MIN && near_samples <= BLE_NEAR_SAMPLES_MAX;
 }
 
@@ -251,6 +280,24 @@ ble_crossing_t ble_proximity_observe(ble_proximity_logic_t *logic, int rssi, int
     }
     logic->next_command_ms = now_ms + logic->cooldown_ms;
     return zone;
+}
+
+void ble_presence_observe(ble_presence_t *p, const ble_automation_config_t *cfg, int rssi, int64_t now)
+{
+    // Physical presence must keep changing even when the shared command
+    // cooldown or a pending vehicle command prevents another action.
+    if (!p->visible) ble_proximity_init(&p->logic, cfg->near, cfg->far, 0, false, false, cfg->near_samples);
+    p->visible = true;
+    p->last_seen_ms = p->timeout_base_ms = now;
+    p->rssi = rssi;
+    ble_proximity_observe(&p->logic, rssi, now);
+}
+
+bool ble_any_near(const ble_presence_t *phones, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        if (phones[i].logic.stable == BLE_CROSSING_NEAR) return true;
+    return false;
 }
 
 void ble_proximity_retry_before_command(ble_proximity_logic_t *logic, ble_crossing_t event, int64_t now_ms)
@@ -425,7 +472,7 @@ bool ble_proximity_self_check(void)
     if (cfg.near_samples != 2) return false;
     if (ble_config_update(&cfg, true, true, false, -85, -85, 20, 45, 1)) return false;
     if (ble_config_update(&cfg, true, true, false, -65, -85, 4, 45, 1)) return false;
-    if (ble_config_update(&cfg, true, true, false, -65, -85, 20, 10, 1)) return false;
+    if (ble_config_update(&cfg, true, true, false, -65, -85, 20, 7, 1)) return false;
     if (ble_config_update(&cfg, true, true, false, -65, -85, 20, 45, 0)) return false;
     if (ble_config_update(&cfg, true, true, false, -65, -85, 20, 45, 4)) return false;
     if (!ble_config_bind(&cfg, "11:22:33:44:55:66", "")) return false;

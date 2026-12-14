@@ -11,6 +11,7 @@
 
 #include "ble_monitor.h"
 #include "byd_legacy_table.h"
+#include "byd_ble_dk.h"
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
@@ -163,18 +164,20 @@ static void new_request_id(char id[37]);
 static const char *queue_control_locked(const char *action, const char *source, const ble_auto_request_t *automatic,
                                         const byd_legacy_config_status_t *legacy)
 {
-    bool ble_available = legacy->ready && legacy->mode != BYD_CLOUD_ONLY;
+    byd_key_family_t family = byd_key_active(legacy);
+    byd_legacy_mode_t mode = byd_key_control_mode(family, legacy->mode);
+    bool ble_available = (family == BYD_KEY_DK || legacy->ready) && mode != BYD_CLOUD_ONLY;
 #if CONFIG_QCBY_ENABLE_4G_MODEM
-    if (legacy->mode == BYD_BLE_ONLY) {
+    if (mode == BYD_BLE_ONLY) {
         if (!ble_available) return "ble_not_ready";
     } else if (!ble_available) {
         const char *error = cloud_error_locked();
         if (error) return error;
     }
 #else
-    if (legacy->mode == BYD_CLOUD_ONLY) return VEHICLE_MODEM_DISABLED_REASON;
+    if (mode == BYD_CLOUD_ONLY) return VEHICLE_MODEM_DISABLED_REASON;
     if (!ble_available) {
-        return legacy->mode == BYD_BLE_ONLY ? "ble_not_ready" : VEHICLE_MODEM_DISABLED_REASON;
+        return mode == BYD_BLE_ONLY ? "ble_not_ready" : VEHICLE_MODEM_DISABLED_REASON;
     }
 #endif
 
@@ -278,6 +281,44 @@ static esp_err_t page(httpd_req_t *req)
     local_http_headers(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_sendstr(req, (const char *)admin_html_start);
+}
+
+static void add_ble_config(cJSON *ble_json, const ble_monitor_status_t *ble, bool status_view)
+{
+    const ble_automation_config_t *cfg = &ble->config;
+    cJSON_AddBoolToObject(ble_json, "bound", ble->bound_count != 0);
+    cJSON_AddNumberToObject(ble_json, "boundCount", ble->bound_count);
+    cJSON_AddNumberToObject(ble_json, "maxDevices", BLE_MAX_BOUND_DEVICES);
+    cJSON_AddStringToObject(ble_json, "address", cfg->address);
+    cJSON_AddStringToObject(ble_json, "name", cfg->name);
+    cJSON_AddBoolToObject(ble_json, "hasIrk", cfg->has_irk);
+    cJSON *devices = cJSON_AddArrayToObject(ble_json, "devices");
+    for (unsigned i = 0; devices && i < ble->bound_count; ++i) {
+        const ble_device_status_t *d = &ble->devices[i];
+        cJSON *item = cJSON_CreateObject();
+        if (!item) break;
+        cJSON_AddItemToArray(devices, item);
+        cJSON_AddStringToObject(item, "mac", d->mac);
+        cJSON_AddStringToObject(item, "name", d->name);
+        cJSON_AddBoolToObject(item, "hasIrk", d->has_irk);
+        cJSON_AddStringToObject(item, "state", d->state == BLE_CROSSING_NEAR ? "NEAR" :
+                                d->state == BLE_CROSSING_FAR ? "FAR" : "UNKNOWN");
+        if (d->visible) cJSON_AddNumberToObject(item, "rssi", d->rssi);
+        else cJSON_AddNullToObject(item, "rssi");
+        cJSON_AddNumberToObject(item, "lastSeenMs", (double)d->last_seen_ms);
+    }
+    cJSON_AddBoolToObject(ble_json, "autoUnlock", cfg->auto_unlock);
+    cJSON_AddBoolToObject(ble_json, "autoLock", cfg->auto_lock);
+    cJSON_AddBoolToObject(ble_json, "dryRun", cfg->dry_run);
+    cJSON_AddNumberToObject(ble_json, "near", cfg->near);
+    cJSON_AddNumberToObject(ble_json, "far", cfg->far);
+    cJSON_AddNumberToObject(ble_json, status_view ? "cooldownSeconds" : "cooldown", cfg->cooldown_seconds);
+    cJSON_AddNumberToObject(ble_json, status_view ? "signalTimeoutSeconds" : "signalTimeout", cfg->signal_timeout_seconds);
+    cJSON_AddNumberToObject(ble_json, "nearSamples", cfg->near_samples);
+    cJSON_AddBoolToObject(ble_json, "autoLockPowerOff", cfg->auto_lock_power_off);
+    cJSON_AddBoolToObject(ble_json, "autoLockCloseWindows", cfg->auto_lock_close_windows);
+    cJSON_AddStringToObject(ble_json, "powerOffCmd", cfg->power_off_cmd == BYD_CMD_POWER_OFF_ALT ? "09" : "08");
+    cJSON_AddStringToObject(ble_json, "closeWindowCmd", cfg->close_window_cmd == BYD_CMD_CLOSE_WINDOWS_ALT ? "0B" : "0C");
 }
 
 static esp_err_t status(httpd_req_t *req)
@@ -388,12 +429,9 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddStringToObject(ble_json, "pairState", ble.pair_state ? ble.pair_state : "idle");
     cJSON_AddNumberToObject(ble_json, "pairRemaining", (double)ble.pair_remaining_sec);
     cJSON_AddStringToObject(ble_json, "keyName", ble.key_name);
-    cJSON_AddBoolToObject(ble_json, "hasIrk", ble.config.has_irk);
     cJSON_AddBoolToObject(ble_json, "connected", ble.connected);
     cJSON_AddStringToObject(ble_json, "signalSource", ble.signal_source ? ble.signal_source : "");
     cJSON_AddStringToObject(ble_json, "resolvedRpa", ble.resolved_rpa);
-    cJSON_AddStringToObject(ble_json, "address", ble.config.address);
-    cJSON_AddStringToObject(ble_json, "name", ble.config.name);
     if (ble.has_rssi) {
         cJSON_AddNumberToObject(ble_json, "rssi", ble.rssi);
         cJSON_AddNumberToObject(ble_json, "rssiAgeMs", (double)ble.rssi_age_ms);
@@ -403,14 +441,7 @@ static esp_err_t status(httpd_req_t *req)
     }
     cJSON_AddStringToObject(ble_json, "detail", ble.detail ? ble.detail : "");
     cJSON_AddNumberToObject(ble_json, "cooldown", (double)ble.cooldown_remaining);
-    cJSON_AddBoolToObject(ble_json, "autoUnlock", ble.config.auto_unlock);
-    cJSON_AddBoolToObject(ble_json, "autoLock", ble.config.auto_lock);
-    cJSON_AddBoolToObject(ble_json, "dryRun", ble.config.dry_run);
-    cJSON_AddNumberToObject(ble_json, "near", ble.config.near);
-    cJSON_AddNumberToObject(ble_json, "far", ble.config.far);
-    cJSON_AddNumberToObject(ble_json, "cooldownSeconds", ble.config.cooldown_seconds);
-    cJSON_AddNumberToObject(ble_json, "signalTimeoutSeconds", ble.config.signal_timeout_seconds);
-    cJSON_AddNumberToObject(ble_json, "nearSamples", ble.config.near_samples);
+    add_ble_config(ble_json, &ble, true);
     cJSON_AddBoolToObject(ble_json, "saved", ble.saved);
     cJSON_AddBoolToObject(ble_json, "autoPending", ble.auto_pending);
 
@@ -442,6 +473,9 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddStringToObject(legacy_json, "lastError", progress.last_error);
     cJSON_AddNumberToObject(legacy_json, "lastMs", (double)progress.last_ms);
     cJSON_AddItemToObject(root, "legacy", legacy_json);
+    byd_key_family_t family = byd_key_active(&legacy);
+    cJSON_AddStringToObject(root, "keyFamily", byd_key_family_name(family));
+    cJSON_AddItemToObject(root, "dk", byd_ble_dk_status(family));
 
     return local_http_json(req, root);
 }
@@ -528,7 +562,10 @@ static esp_err_t ble_pair(httpd_req_t *req)
 
     if (len != strlen(body)) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Expected start or stop");
     if (strcmp(body, "start") == 0) {
-        if (!ble_monitor_pair_start()) {
+        err = ble_monitor_pair_start();
+        if (err == ESP_ERR_NO_MEM)
+            return local_http_reject(req, HTTPD_400_BAD_REQUEST, "已达 4 台设备上限，请先移除一台再配对");
+        if (err != ESP_OK) {
             local_http_headers(req);
             httpd_resp_set_status(req, "503 Service Unavailable");
             return httpd_resp_sendstr(req, "Bluetooth stack not ready");
@@ -608,14 +645,41 @@ static esp_err_t ble_bind(httpd_req_t *req)
 
     cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
     const cJSON *addr_item = cJSON_GetObjectItemCaseSensitive(root, "address");
+    if (!addr_item) addr_item = cJSON_GetObjectItemCaseSensitive(root, "mac");
     const cJSON *name_item = cJSON_GetObjectItemCaseSensitive(root, "name");
     const char *address = cJSON_IsString(addr_item) ? addr_item->valuestring : NULL;
     const char *name = cJSON_IsString(name_item) ? name_item->valuestring : "";
     err = address && (!name_item || cJSON_IsString(name_item)) ?
           ble_monitor_bind(address, name) : ESP_ERR_INVALID_ARG;
     cJSON_Delete(root);
+    if (err == ESP_ERR_NO_MEM) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "已达 4 台设备上限");
     if (err == ESP_ERR_INVALID_ARG) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid Bluetooth address");
     if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", "蓝牙绑定保存失败", false);
+    return accepted(req);
+}
+
+static esp_err_t ble_unbind(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (!req->content_len) {
+        err = ble_monitor_unbind(NULL);
+    } else {
+        char body[128];
+        size_t len = 0;
+        if (local_http_recv_body(req, body, sizeof(body), &len) != ESP_OK || len != strlen(body))
+            return local_http_reject(req, HTTPD_400_BAD_REQUEST, "Invalid unbind payload");
+        cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
+        const cJSON *mac = cJSON_GetObjectItemCaseSensitive(root, "mac");
+        const cJSON *all = cJSON_GetObjectItemCaseSensitive(root, "all");
+        if (cJSON_IsObject(root) && cJSON_GetArraySize(root) == 1) {
+            if (cJSON_IsString(mac)) err = ble_monitor_unbind(mac->valuestring);
+            else if (cJSON_IsTrue(all)) err = ble_monitor_unbind(NULL);
+        }
+        cJSON_Delete(root);
+    }
+    if (err == ESP_ERR_INVALID_ARG) return local_http_reject(req, HTTPD_400_BAD_REQUEST, "请指定已绑定设备的 MAC");
+    if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", "移除设备失败", false);
     return accepted(req);
 }
 
@@ -629,10 +693,43 @@ static bool json_int(const cJSON *obj, const char *key, int *out)
     return true;
 }
 
+static uint8_t power_code(const cJSON *item)
+{
+    if (cJSON_IsNumber(item)) {
+        if (item->valuedouble == BYD_CMD_POWER_OFF) return BYD_CMD_POWER_OFF;
+        if (item->valuedouble == BYD_CMD_POWER_OFF_ALT) return BYD_CMD_POWER_OFF_ALT;
+    } else if (cJSON_IsString(item)) {
+        const char *s = item->valuestring;
+        if (!strcmp(s, "08") || !strcmp(s, "0x08")) return BYD_CMD_POWER_OFF;
+        if (!strcmp(s, "09") || !strcmp(s, "0x09")) return BYD_CMD_POWER_OFF_ALT;
+    }
+    return 0;
+}
+
+static uint8_t window_code(const cJSON *item)
+{
+    if (cJSON_IsNumber(item)) {
+        if (item->valuedouble == 12) return BYD_CMD_CLOSE_WINDOWS;
+        if (item->valuedouble == 11) return BYD_CMD_CLOSE_WINDOWS_ALT;
+    } else if (cJSON_IsString(item)) {
+        const char *s = item->valuestring;
+        if (!strcmp(s, "0C") || !strcmp(s, "0x0C")) return BYD_CMD_CLOSE_WINDOWS;
+        if (!strcmp(s, "0B") || !strcmp(s, "0x0B")) return BYD_CMD_CLOSE_WINDOWS_ALT;
+    }
+    return 0;
+}
+
 static esp_err_t ble_config(httpd_req_t *req)
 {
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
-    char body[256];
+    ble_monitor_status_t ble;
+    ble_monitor_get_status(&ble);
+    if (req->method == HTTP_GET) {
+        cJSON *json = cJSON_CreateObject();
+        if (json) add_ble_config(json, &ble, false);
+        return local_http_json(req, json);
+    }
+    char body[512];
     size_t len = 0;
     esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
     if (err == ESP_ERR_INVALID_SIZE) {
@@ -649,9 +746,17 @@ static esp_err_t ble_config(httpd_req_t *req)
     int near_samples = BLE_DEFAULT_NEAR_SAMPLES;
     const cJSON *timeout_item = cJSON_GetObjectItemCaseSensitive(root, "signalTimeout");
     const cJSON *samples_item = cJSON_GetObjectItemCaseSensitive(root, "nearSamples");
-    bool timeout_ok = !timeout_item || json_int(root, "signalTimeout", &sig_timeout);
+    bool timeout_ok = !timeout_item || (json_int(root, "signalTimeout", &sig_timeout) &&
+                       sig_timeout >= BLE_SIGNAL_TIMEOUT_MIN_SEC && sig_timeout <= BLE_SIGNAL_TIMEOUT_MAX_SEC);
     bool samples_ok = !samples_item || json_int(root, "nearSamples", &near_samples);
-    bool parsed = cJSON_IsBool(auto_unlock) && cJSON_IsBool(auto_lock) &&
+    const cJSON *power = cJSON_GetObjectItemCaseSensitive(root, "autoLockPowerOff");
+    const cJSON *windows = cJSON_GetObjectItemCaseSensitive(root, "autoLockCloseWindows");
+    const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "closeWindowCmd");
+    uint8_t code = cmd ? window_code(cmd) : ble.config.close_window_cmd;
+    const cJSON *power_item = cJSON_GetObjectItemCaseSensitive(root, "powerOffCmd");
+    uint8_t power_cmd = power_item ? power_code(power_item) : ble.config.power_off_cmd;
+    bool parsed = power_cmd && code && (!power || cJSON_IsBool(power)) && (!windows || cJSON_IsBool(windows)) &&
+                  cJSON_IsBool(auto_unlock) && cJSON_IsBool(auto_lock) &&
                   cJSON_IsBool(dry_run) && timeout_ok && samples_ok &&
                   json_int(root, "near", &near) &&
                   json_int(root, "far", &far) &&
@@ -659,11 +764,100 @@ static esp_err_t ble_config(httpd_req_t *req)
     const char *error_message = "Invalid automation settings";
     err = parsed ? ble_monitor_update_config(
         cJSON_IsTrue(auto_unlock), cJSON_IsTrue(auto_lock), cJSON_IsTrue(dry_run),
-        near, far, cooldown, sig_timeout, near_samples, &error_message) : ESP_ERR_INVALID_ARG;
+        near, far, cooldown, sig_timeout, near_samples,
+        power ? cJSON_IsTrue(power) : ble.config.auto_lock_power_off, power_cmd,
+        windows ? cJSON_IsTrue(windows) : ble.config.auto_lock_close_windows, code, &error_message) : ESP_ERR_INVALID_ARG;
     cJSON_Delete(root);
     if (err == ESP_ERR_INVALID_ARG) return local_http_reject(req, HTTPD_400_BAD_REQUEST, error_message);
     if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", error_message, false);
-    return accepted(req);
+    ble_monitor_get_status(&ble);
+    httpd_resp_set_status(req, "202 Accepted");
+    cJSON *json = cJSON_CreateObject();
+    if (json) {
+        cJSON_AddBoolToObject(json, "ok", true);
+        add_ble_config(json, &ble, false);
+    }
+    return local_http_json(req, json);
+}
+
+typedef struct {
+    httpd_req_t *req;
+    byd_command_t cmd;
+} probe_job_t;
+
+static void probe_worker(void *arg)
+{
+    probe_job_t job = *(probe_job_t *)arg;
+    free(arg);
+    int64_t start = esp_timer_get_time();
+    byd_legacy_config_status_t legacy;
+    byd_legacy_get_config(&legacy);
+    byd_key_family_t family = byd_key_active(&legacy);
+    const char *reason;
+    uint8_t status_byte = 0;
+    byd_ble_result_t result = byd_ble_probe(family, job.cmd, &reason, &status_byte);
+    int64_t elapsed = (esp_timer_get_time() - start) / 1000;
+    vehicle_operation_release(VEHICLE_OP_CONTROL);
+    char hex[3];
+    snprintf(hex, sizeof(hex), "%02X", (uint8_t)job.cmd);
+    cJSON *json = cJSON_CreateObject();
+    if (json) {
+        cJSON_AddBoolToObject(json, "ok", result == BLE_CTRL_OK);
+        cJSON_AddStringToObject(json, "keyFamily", byd_key_family_name(family));
+        cJSON_AddStringToObject(json, "action", byd_power_command(job.cmd) ? "power_off" : "close_windows");
+        cJSON_AddStringToObject(json, "cmdHex", hex);
+        if (result == BLE_CTRL_OK || result == BLE_CTRL_REJECTED) cJSON_AddNumberToObject(json, "status", status_byte);
+        else cJSON_AddNullToObject(json, "status");
+        cJSON_AddStringToObject(json, "message", reason);
+        cJSON_AddNumberToObject(json, "elapsedMs", (double)elapsed);
+    }
+    local_http_json(job.req, json);
+    httpd_req_async_handler_complete(job.req);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t ble_test_extra(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    char body[128];
+    size_t len;
+    if (local_http_recv_body(req, body, sizeof(body), &len) != ESP_OK) {
+        return local_http_error(req, "400 Bad Request", "Invalid probe body", true);
+    }
+    cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
+    const char *action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "action"));
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+    uint8_t cmd = 0;
+    if (action && !strcmp(action, "ac_off")) {
+        if (!item || power_code(item) == BYD_CMD_POWER_OFF) cmd = BYD_CMD_POWER_OFF;
+    } else if (action && (!strcmp(action, "power_off") || !strcmp(action, "close_windows"))) {
+        bool power = !strcmp(action, "power_off");
+        if (item) cmd = power ? power_code(item) : window_code(item);
+        else {
+            ble_monitor_status_t ble;
+            ble_monitor_get_status(&ble);
+            cmd = power ? ble.config.power_off_cmd : ble.config.close_window_cmd;
+        }
+    }
+    cJSON_Delete(root);
+    if (!cmd) return local_http_error(req, "400 Bad Request", "Invalid BLE action or cmd", false);
+    if (vehicle_operation_try_acquire(VEHICLE_OP_CONTROL) != VEHICLE_OP_IDLE) {
+        return local_http_error(req, "409 Conflict", "Vehicle operation busy", false);
+    }
+    probe_job_t *job = malloc(sizeof(*job));
+    if (!job || httpd_req_async_handler_begin(req, &job->req) != ESP_OK) {
+        free(job);
+        vehicle_operation_release(VEHICLE_OP_CONTROL);
+        return local_http_error(req, "503 Service Unavailable", "Cannot start probe", false);
+    }
+    job->cmd = cmd;
+    if (xTaskCreate(probe_worker, "ble_probe", 5120, job, 4, NULL) != pdPASS) {
+        vehicle_operation_release(VEHICLE_OP_CONTROL);
+        local_http_error(job->req, "503 Service Unavailable", "Cannot start probe", false);
+        httpd_req_async_handler_complete(job->req);
+        free(job);
+    }
+    return ESP_OK;
 }
 
 static esp_err_t update_token(httpd_req_t *req)
@@ -775,6 +969,7 @@ static esp_err_t legacy_config(httpd_req_t *req)
         else if (!begin_legacy_settings()) err = ESP_ERR_INVALID_STATE;
         else {
             err = byd_legacy_update_config(body);
+            if (err == ESP_OK) err = byd_key_select(BYD_KEY_LEGACY);
             end_legacy_settings();
         }
     }
@@ -812,6 +1007,129 @@ static esp_err_t legacy_disconnect(httpd_req_t *req)
     byd_legacy_get_progress(&progress);
     esp_err_t err = progress.connected ? ESP_ERR_TIMEOUT : ESP_OK;
     return local_legacy_response(req, err, NULL);
+}
+
+static esp_err_t dk_config_response(httpd_req_t *req)
+{
+    byd_legacy_config_status_t legacy;
+    byd_legacy_get_config(&legacy);
+    byd_key_family_t family = byd_key_active(&legacy);
+    cJSON *root = byd_ble_dk_status(family);
+    if (root) cJSON_AddStringToObject(root, "keyFamily", byd_key_family_name(family));
+    return local_http_json(req, root);
+}
+
+static esp_err_t dk_config_get(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    return dk_config_response(req);
+}
+
+static esp_err_t dk_settings_error(httpd_req_t *req, esp_err_t err)
+{
+    if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE) {
+        return local_http_error(req, "400 Bad Request", "Invalid key configuration", false);
+    }
+    if (err == ESP_ERR_INVALID_STATE || err == ESP_ERR_NOT_FOUND) {
+        return local_http_error(req, "409 Conflict",
+                                err == ESP_ERR_NOT_FOUND ? "Key family is not configured" : "Vehicle operation busy", false);
+    }
+    return local_http_error(req, "500 Internal Server Error", "Could not save key configuration", false);
+}
+
+static esp_err_t dk_settings_post(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    bool select = strcmp(req->uri, "/api/key-family") == 0;
+    char body[400] = {0};
+    size_t len = 0;
+    esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
+    cJSON *json = NULL;
+    if (err == ESP_OK && len == strlen(body) && !strstr(body, "\\u0000")) {
+        json = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
+    }
+    if (err == ESP_OK) {
+        if (!cJSON_IsObject(json)) err = ESP_ERR_INVALID_ARG;
+        else if (!begin_legacy_settings()) err = ESP_ERR_INVALID_STATE;
+        else {
+            if (select) {
+                const cJSON *family = cJSON_GetObjectItemCaseSensitive(json, "family");
+                const char *name = cJSON_GetStringValue(family);
+                if (name && strcmp(name, "dk") == 0) err = byd_key_select(BYD_KEY_DK);
+                else if (name && strcmp(name, "legacy") == 0) {
+                    byd_legacy_config_status_t legacy;
+                    byd_legacy_get_config(&legacy);
+                    err = legacy.car_mac[0] && legacy.has_uid && legacy.has_pwd ?
+                        byd_key_select(BYD_KEY_LEGACY) : ESP_ERR_NOT_FOUND;
+                } else err = ESP_ERR_INVALID_ARG;
+            } else err = byd_ble_dk_save(json);
+            end_legacy_settings();
+        }
+    }
+    if (cJSON_IsObject(json)) {
+        cJSON *item;
+        cJSON_ArrayForEach(item, json) {
+            if (cJSON_IsString(item)) mbedtls_platform_zeroize(item->valuestring, strlen(item->valuestring));
+        }
+    }
+    cJSON_Delete(json);
+    mbedtls_platform_zeroize(body, sizeof(body));
+    return err == ESP_OK ? dk_config_response(req) : dk_settings_error(req, err);
+}
+
+static esp_err_t dk_clear(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    if (req->content_len) return dk_settings_error(req, ESP_ERR_INVALID_ARG);
+    if (!begin_legacy_settings()) return dk_settings_error(req, ESP_ERR_INVALID_STATE);
+    esp_err_t err = byd_ble_dk_clear();
+    end_legacy_settings();
+    return err == ESP_OK ? dk_config_response(req) : dk_settings_error(req, err);
+}
+
+static esp_err_t dk_test_response(httpd_req_t *req, bool ok, const byd_dk_result_t *result)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return local_http_json(req, NULL);
+    cJSON_AddBoolToObject(root, "ok", ok);
+    cJSON_AddStringToObject(root, "stage", result->stage);
+    cJSON_AddStringToObject(root, "message", result->message);
+    cJSON_AddNumberToObject(root, "status", result->status);
+    cJSON_AddNumberToObject(root, "elapsedMs", (double)result->elapsed_ms);
+    return local_http_json(req, root);
+}
+
+static void dk_test_worker(void *arg)
+{
+    httpd_req_t *req = arg;
+    byd_dk_result_t result;
+    bool ok = byd_ble_dk_test_auth(&result);
+    vehicle_operation_release(VEHICLE_OP_LEGACY);
+    dk_test_response(req, ok, &result);
+    httpd_req_async_handler_complete(req);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t dk_test_auth(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    if (req->content_len) return dk_settings_error(req, ESP_ERR_INVALID_ARG);
+    if (vehicle_operation_try_acquire(VEHICLE_OP_LEGACY) != VEHICLE_OP_IDLE) {
+        const byd_dk_result_t result = {.stage = "connect", .message = "Vehicle operation busy"};
+        httpd_resp_set_status(req, "409 Conflict");
+        return dk_test_response(req, false, &result);
+    }
+    httpd_req_t *async;
+    if (httpd_req_async_handler_begin(req, &async) != ESP_OK) {
+        vehicle_operation_release(VEHICLE_OP_LEGACY);
+        return local_http_error(req, "503 Service Unavailable", "Could not start authentication test", false);
+    }
+    if (xTaskCreate(dk_test_worker, "dk_test", 4096, async, 4, NULL) != pdPASS) {
+        vehicle_operation_release(VEHICLE_OP_LEGACY);
+        local_http_error(async, "503 Service Unavailable", "Could not start authentication test", false);
+        httpd_req_async_handler_complete(async);
+    }
+    return ESP_OK;
 }
 
 static esp_err_t update_wifi(httpd_req_t *req)
@@ -883,6 +1201,7 @@ void local_admin_start(void)
 
     local_wifi_start();
     byd_legacy_store_init();
+    byd_ble_dk_init();
     byd_legacy_ble_init();
     ble_monitor_start();
     local_http_init();
@@ -890,7 +1209,7 @@ void local_admin_start(void)
     config.stack_size = 6144;
     config.open_fn = local_http_accept;
     config.max_open_sockets = 4;
-    config.max_uri_handlers = 24;
+    config.max_uri_handlers = 27;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
@@ -906,12 +1225,20 @@ void local_admin_start(void)
         { .uri = "/api/legacy/disconnect", .method = HTTP_POST, .handler = legacy_disconnect },
         { .uri = "/api/legacy/seed", .method = HTTP_POST, .handler = local_ota_seed },
         { .uri = "/api/legacy/clear", .method = HTTP_POST, .handler = legacy_clear },
+        { .uri = "/api/dk/config", .method = HTTP_GET, .handler = dk_config_get },
+        { .uri = "/api/dk/config", .method = HTTP_POST, .handler = dk_settings_post },
+        { .uri = "/api/dk/clear", .method = HTTP_POST, .handler = dk_clear },
+        { .uri = "/api/dk/test-auth", .method = HTTP_POST, .handler = dk_test_auth },
+        { .uri = "/api/key-family", .method = HTTP_POST, .handler = dk_settings_post },
         { .uri = "/api/wifi", .method = HTTP_POST, .handler = update_wifi },
         { .uri = "/api/wifi/radio", .method = HTTP_POST, .handler = update_wifi_radio },
         { .uri = "/api/ble/devices", .method = HTTP_GET, .handler = ble_devices },
         { .uri = "/api/ble/scan", .method = HTTP_POST, .handler = ble_scan },
         { .uri = "/api/ble/pair", .method = HTTP_POST, .handler = ble_pair },
+        { .uri = "/api/ble/unbind", .method = HTTP_POST, .handler = ble_unbind },
         { .uri = "/api/ble/bind", .method = HTTP_POST, .handler = ble_bind },
+        { .uri = "/api/ble/test-extra", .method = HTTP_POST, .handler = ble_test_extra },
+        { .uri = "/api/ble/config", .method = HTTP_GET, .handler = ble_config },
         { .uri = "/api/ble/config", .method = HTTP_POST, .handler = ble_config },
         { .uri = "/api/system/ota", .method = HTTP_POST, .handler = local_ota_upload },
         { .uri = "/api/logs", .method = HTTP_GET, .handler = get_logs },

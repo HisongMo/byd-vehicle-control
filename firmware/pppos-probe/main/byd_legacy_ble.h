@@ -19,8 +19,24 @@ typedef enum {
     BLE_CTRL_CANCELLED,
 } byd_ble_result_t;
 
-#define BYD_CMD_UNLOCK 0x05
-#define BYD_CMD_LOCK 0x07
+typedef enum {
+    BYD_CMD_UNLOCK = 0x05,
+    BYD_CMD_LOCK = 0x07,
+    BYD_CMD_POWER_OFF = 0x08,
+    BYD_CMD_POWER_OFF_ALT = 0x09,
+    BYD_CMD_CLOSE_WINDOWS_ALT = 0x0b,
+    BYD_CMD_CLOSE_WINDOWS = 0x0c,
+} byd_command_t;
+
+static inline bool byd_power_command(uint8_t cmd)
+{
+    return cmd == BYD_CMD_POWER_OFF || cmd == BYD_CMD_POWER_OFF_ALT;
+}
+
+static inline bool byd_extra_command(uint8_t cmd)
+{
+    return byd_power_command(cmd) || cmd == BYD_CMD_CLOSE_WINDOWS || cmd == BYD_CMD_CLOSE_WINDOWS_ALT;
+}
 
 typedef struct {
     const char *stage;

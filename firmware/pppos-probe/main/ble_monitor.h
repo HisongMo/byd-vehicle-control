@@ -29,7 +29,17 @@ typedef struct {
 } ble_last_event_t;
 
 typedef struct {
+    char mac[BLE_ADDR_STR_LEN + 1], name[BLE_NAME_MAX_LEN + 1];
+    bool has_irk, visible;
+    ble_crossing_t state;
+    int rssi;
+    int64_t last_seen_ms;
+} ble_device_status_t;
+
+typedef struct {
     bool ready;
+    unsigned bound_count;
+    ble_device_status_t devices[BLE_MAX_BOUND_DEVICES];
     bool scanning;
     const char *scan_state;
     size_t scan_count;
@@ -57,12 +67,14 @@ size_t ble_monitor_get_devices(ble_nearby_device_t *out, size_t max_count,
                                bool *scanning, const char **scan_state);
 esp_err_t ble_monitor_scan_start(void);
 void ble_monitor_scan_stop(void);
-bool ble_monitor_pair_start(void);
+esp_err_t ble_monitor_unbind(const char *mac);
+esp_err_t ble_monitor_pair_start(void);
 void ble_monitor_pair_stop(void);
 esp_err_t ble_monitor_bind(const char *address, const char *name);
 esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
                                int near, int far, int cooldown_seconds,
                                int signal_timeout_seconds, int near_samples,
+                               bool power_off, uint8_t power_cmd, bool close_windows, uint8_t window_cmd,
                                const char **error_message);
 bool ble_monitor_can_submit_auto(const ble_auto_request_t *automatic, const char *action, const char **reason);
 void ble_monitor_on_control_update(const char *state, const char *reason, bool pending);

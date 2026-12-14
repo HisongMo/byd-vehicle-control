@@ -26,7 +26,7 @@
           <li data-index="2"><span class="step-index" aria-hidden="true">2</span><div><strong>刷入固件</strong><small>选择匹配的固件方案</small></div></li>
           <li data-index="3"><span class="step-index" aria-hidden="true">3</span><div><strong>连接家庭 <span class="keep-together">Wi-Fi</span></strong><small>通过 USB 写入网络设置</small></div></li>
           <li data-index="4"><span class="step-index" aria-hidden="true">4</span><div><strong>配网完成</strong><small>打开局域网管理后台</small></div></li>
-          <li data-index="5"><span class="step-index" aria-hidden="true">5</span><div><strong>扫码写入老钥匙</strong><small>官方 App 扫码直推板端</small></div></li>
+          <li data-index="5"><span class="step-index" aria-hidden="true">5</span><div><strong>扫码写入蓝牙钥匙</strong><small>官方 App 扫码直推板端</small></div></li>
         </ol>
         <div class="sidebar-foot" id="device-summary">等待开发板连接</div>
       </aside>
@@ -85,7 +85,7 @@
               <p id="online-cred" class="micro"></p>
             </div>
             <div class="actions">
-              <button id="online-to-qr" class="button primary" type="button">直接扫码写入老钥匙 <span aria-hidden="true">→</span></button>
+              <button id="online-to-qr" class="button primary" type="button">直接扫码写入蓝牙钥匙 <span aria-hidden="true">→</span></button>
               <button id="open-online" class="button secondary" type="button">打开管理后台 ↗</button>
               <button id="copy-online-code" class="button secondary" type="button">复制口令</button>
             </div>
@@ -127,13 +127,13 @@
             </div>
           </div>
           <div class="actions">
-            <button id="goto-qr" class="button primary" type="button">下一步：电脑扫码写入老钥匙 <span aria-hidden="true">→</span></button>
+            <button id="goto-qr" class="button primary" type="button">下一步：电脑扫码写入蓝牙钥匙 <span aria-hidden="true">→</span></button>
           </div>
           <div class="next-step">支持安卓与 iOS 用户直接用手机上的「比亚迪官方 App」扫描下一步二维码，无需安装额外手机配网 App。</div>
           <button class="button quiet back" id="back-done" type="button">← 连接另一块开发板</button>
         </section>
         <section class="panel" id="step-5" aria-labelledby="title-5" hidden>
-          <div class="panel-head"><h2 id="title-5" tabindex="-1">扫码写入老钥匙</h2><span class="tag" id="qr-tag">等待扫码</span></div>
+          <div class="panel-head"><h2 id="title-5" tabindex="-1">扫码写入蓝牙钥匙</h2><span class="tag" id="qr-tag">等待扫码</span></div>
           <p>点击生成授权二维码，用手机上的「比亚迪官方 App」（安卓 / iOS 均可）直接对准电脑屏幕扫一扫并点击确认。</p>
           <div class="qr-box">
             <p id="qr-status" class="micro" role="status">尚未开始扫码。</p>
@@ -143,20 +143,49 @@
               <button id="qr-cancel" class="button secondary" type="button" hidden>取消扫码</button>
             </div>
           </div>
+          <details id="qr-diagnostics" class="help" hidden>
+            <summary>脱敏协议诊断信息（可复制反馈）</summary>
+            <pre id="qr-diagnostics-json"></pre>
+            <button id="copy-qr-diagnostics" class="button secondary" type="button">复制诊断信息</button>
+          </details>
           <form id="key-form" autocomplete="off" class="key-form">
-            <div class="section-sep">核对老钥匙三要素与目标开发板</div>
+            <div class="section-sep" id="key-heading">核对老钥匙三要素与目标开发板</div>
+            <label for="key-family">钥匙类型 <span class="tag" id="key-family-tag">老钥匙 (Legacy)</span></label>
+            <select id="key-family">
+              <option value="legacy">老钥匙 (Legacy)</option>
+              <option value="dk">新钥匙 (DK)</option>
+            </select>
             <label for="key-mac">车机 MAC</label>
             <input id="key-mac" type="text" placeholder="12 位十六进制，可带冒号" spellcheck="false" autocomplete="off" required>
-            <label for="key-phone">车主手机号</label>
-            <input id="key-phone" type="text" inputmode="numeric" placeholder="11 位数字" spellcheck="false" autocomplete="off" required>
-            <div id="phone-cands" class="cand-row" hidden></div>
-            <label for="key-pwd">28 位蓝牙密码</label>
-            <div class="control-row">
-              <input id="key-pwd" type="password" placeholder="28 位十六进制字符" spellcheck="false" autocomplete="new-password" required>
-              <button id="show-key-pwd" class="button secondary" type="button" aria-pressed="false">显示密码</button>
-            </div>
+            <fieldset id="legacy-key-fields" class="key-fields" aria-label="老钥匙资料">
+              <label for="key-phone">车主手机号</label>
+              <input id="key-phone" type="text" inputmode="numeric" placeholder="11 位数字" spellcheck="false" autocomplete="off" required>
+              <div id="phone-cands" class="cand-row" hidden></div>
+              <label for="key-pwd">28 位蓝牙密码</label>
+              <div class="control-row">
+                <input id="key-pwd" type="password" placeholder="28 位十六进制字符" spellcheck="false" autocomplete="new-password" required>
+                <button id="show-key-pwd" class="button secondary" type="button" aria-pressed="false">显示密码</button>
+              </div>
+            </fieldset>
+            <fieldset id="dk-key-fields" class="key-fields" aria-label="新钥匙资料" hidden disabled>
+              <label for="dk-address-type">车机地址类型</label>
+              <select id="dk-address-type">
+                <option value="0">公开 (Public)</option>
+                <option value="1">随机 (Random)</option>
+              </select>
+              <label for="dk-key-slot">密钥槽位 (Key Slot)</label>
+              <input id="dk-key-slot" type="text" inputmode="numeric" pattern="[0-9]{1,3}" placeholder="0–255" required>
+              <p id="dk-slot-warning" class="micro" role="status" hidden>云端未返回密钥槽位，请手动填写 0–255。</p>
+              <p id="dk-key-status" class="micro">DK 密钥待填写</p>
+              <p id="dk-expiry" class="micro" hidden></p>
+              <details id="dk-manual" class="help" open>
+                <summary>手动填写 DK 密钥</summary>
+                <label for="dk-key">DK 密钥</label>
+                <input id="dk-key" type="password" placeholder="2–64 位十六进制字符，须为偶数" spellcheck="false" autocomplete="new-password" required>
+              </details>
+            </fieldset>
             <div class="options">
-              <label class="check"><input id="key-ble-only" type="checkbox"> 仅蓝牙直连模式（纯 C3 / S3 无 4G 裸板请勾选；带 4G 完整版不勾选即「蓝牙优先 + 4G 兜底」）</label>
+              <label id="legacy-ble-option" class="check"><input id="key-ble-only" type="checkbox"> 仅蓝牙直连模式（纯 C3 / S3 无 4G 裸板请勾选；带 4G 完整版不勾选即「蓝牙优先 + 4G 兜底」）</label>
               <label class="check"><input id="key-hotspot" type="checkbox"> 开发板热点模式（192.168.4.1，无需局域网口令）</label>
             </div>
             <div id="key-lan-group">
@@ -171,7 +200,14 @@
             <div class="actions">
               <button id="push-key" class="button primary" type="submit">一键写入开发板并验证 ✓</button>
             </div>
-            <div id="push-result" class="connected" hidden></div>
+            <div id="push-result" class="connected" role="status" hidden></div>
+            <div id="dk-followup" hidden>
+              <div class="actions">
+                <button id="test-dk-auth" class="button secondary" type="button">立即测试新钥匙鉴权（不控车）</button>
+                <a id="open-dk-admin" class="button link" target="_blank" rel="noopener noreferrer">打开开发板管理后台 ↗</a>
+              </div>
+              <p id="dk-test-result" class="micro" role="status" hidden></p>
+            </div>
           </form>
           <button class="button quiet back" id="back-qr" type="button">← 返回上一步</button>
         </section>

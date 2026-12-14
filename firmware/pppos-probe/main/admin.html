@@ -92,6 +92,11 @@
     .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
     .switch-list{margin-top:10px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
     .switch-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 13px;margin:0;background:var(--surface);border-bottom:1px solid var(--line);cursor:pointer;font-size:14px;font-weight:600}
+    .lock-extras{margin-left:16px;border-left:2px solid var(--line);padding-bottom:10px}
+    .lock-extras .switch-row{font-size:13px;font-weight:500}
+    .lock-extras .note{margin:8px 13px 0}
+    .lock-extras select{width:auto;max-width:65%;font-size:13px;padding:7px}
+    .probe-row summary{cursor:pointer;font-weight:600;font-size:14px}
     .switch-row:last-child{border-bottom:none}
     .switch-desc{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:2px}
     input[type=checkbox]{
@@ -186,7 +191,7 @@
           <span class="pill" id="quick-ble-pill" data-tone="muted">蓝牙未绑定</span>
           <span class="quick-rssi" id="quick-ble-rssi">— dBm</span>
           <span class="label" id="quick-ble-name"></span>
-          <span class="pill" id="quick-legacy" data-tone="muted">老钥匙蓝牙 · 未配置</span>
+          <span class="pill" id="active-key" data-tone="muted">未配置</span>
         </div>
         <button type="button" id="goto-ble" class="secondary sm">蓝牙设置</button>
       </div>
@@ -236,13 +241,10 @@
         </div>
 
         <div class="ble-hero">
-          <div class="ble-head">
-            <div>
-              <p class="ble-name" id="ble-bound-name">未绑定设备</p>
-              <p class="label" id="ble-bound-addr">点击下方「开启配对模式」或在扫描列表中绑定设备</p>
-            </div>
-            <button type="button" id="ble-unbind" class="secondary sm" hidden>解除绑定</button>
-          </div>
+          <p class="ble-name" id="ble-bound-title">已绑定设备（0 / 4）</p>
+          <p class="note">最多绑定 4 台设备：任意一台靠近即解锁；所有在车设备全部离开后才自动锁车（防止车内留人误锁）。</p>
+          <div class="ble-list" id="ble-bound-list"></div>
+          <p class="note" id="ble-full" hidden>已满 4 台（需先移除一台再新增）</p>
           <div class="ble-rssi-row">
             <span class="ble-rssi" id="ble-rssi">— dBm</span>
             <span class="label" id="ble-source" hidden></span>
@@ -253,7 +255,7 @@
 
         <div class="actions">
           <button type="button" id="ble-pair" disabled>开启配对模式</button>
-          <button type="button" id="ble-scan" class="secondary" disabled>扫描附近</button>
+          <button type="button" id="ble-scan" class="secondary" disabled>扫描添加设备</button>
           <span class="label" id="ble-scan-detail">尚未扫描</span>
         </div>
         <p class="note" id="ble-pair-hint">iPhone 和现代 Android 手机会轮换蓝牙 MAC 地址，iPhone 通常也不会在扫描中显示名称。请点击「开启配对模式」，然后在 iPhone「设置 → 蓝牙」中选择 QCBY-Key-XXXXXX 配对。如果已在 iPhone 上忽略此设备，请重新开启配对模式后再配对。</p>
@@ -284,7 +286,7 @@
         <div class="bar">
           <div>
             <h2 id="auto-heading">自动化设置</h2>
-            <p class="label">靠近按确认包数触发（默认 1 包极速解锁），远离需连续 3 包防误锁；网关确认车速为 0 后下发</p>
+            <p class="label">靠近按确认包数触发（默认 1 包极速解锁），远离需连续 3 包防误锁；蓝牙直连不经过网关车速检查</p>
           </div>
           <span class="pill" id="auto-mode" data-tone="muted">未开启</span>
         </div>
@@ -298,6 +300,27 @@
               <span>远离自动锁车<span class="switch-desc">信号弱于等于远离阈值时锁车</span></span>
               <input id="auto-lock" type="checkbox">
             </label>
+            <div class="lock-extras">
+              <label class="switch-row" for="auto-power"><span>锁车前自动熄火（纯蓝牙）</span>
+                <input id="auto-power" type="checkbox">
+              </label>
+              <label class="switch-row" for="power-cmd">熄火指令码
+                <select id="power-cmd">
+                  <option value="08">0x08（推荐/老钥匙已实测）</option>
+                  <option value="09">0x09（备选）</option>
+                </select>
+              </label>
+              <label class="switch-row" for="auto-windows"><span>锁车后自动关车窗（纯蓝牙）</span>
+                <input id="auto-windows" type="checkbox">
+              </label>
+              <label class="switch-row" for="window-cmd">关窗指令码
+                <select id="window-cmd">
+                  <option value="0C">0x0C（推荐/老钥匙已实测）</option>
+                  <option value="0B">0x0B（备选）</option>
+                </select>
+              </label>
+              <p class="note">实测关车窗仅在整车熄火后生效；若担心离车未熄火，建议同时开启「锁车前自动熄火」（自动按 熄火 → 锁车 → 关车窗 单连接顺序执行）。熄火未确认仍会尝试锁车，仅在蓝牙锁车成功后关窗。</p>
+            </div>
             <label class="switch-row" for="auto-dry-run">
               <span>仅记录演练（不下发指令）<span class="switch-desc">仅记录拟触发事件与信号，便于现场调阈值</span></span>
               <input id="auto-dry-run" type="checkbox">
@@ -317,8 +340,9 @@
               <input id="auto-cooldown" type="number" min="5" max="3600" step="1" value="30" required>
             </div>
             <div>
-              <label class="field-label" for="auto-timeout">信号丢失重置 (秒)</label>
-              <input id="auto-timeout" type="number" min="12" max="300" step="1" value="45" required>
+              <label class="field-label" for="auto-timeout">信号丢失超时 (秒)</label>
+              <input id="auto-timeout" type="number" min="8" max="300" step="1" value="45" required>
+              <small>从车旁彻底失联满此时长也会兜底触发自动锁车（开启远离锁车时生效，建议 12～15 秒）</small>
             </div>
           </div>
           <div>
@@ -334,6 +358,17 @@
           </div>
         </form>
         <p class="note" id="auto-result" role="status"></p>
+        <details class="probe-row">
+          <summary>纯蓝牙扩展指令实测</summary>
+          <p class="note">实测会立即发送真实指令，演练模式也会执行。请先停稳挂 P 挡，确认车窗周围无人、无障碍物。</p>
+          <div class="actions">
+            <button type="button" class="secondary sm" data-probe="08">测蓝牙熄火 (0x08)</button>
+            <button type="button" class="secondary sm" data-probe="0C">测蓝牙关窗 (0x0C)</button>
+            <button type="button" class="secondary sm" data-probe="09">测熄火备选 (0x09)</button>
+            <button type="button" class="secondary sm" data-probe="0B">测关窗备选 (0x0B)</button>
+          </div>
+          <p class="note" id="probe-result" role="status"></p>
+        </details>
       </section>
       <section class="panel" aria-labelledby="legacy-heading">
         <div class="bar">
@@ -393,6 +428,46 @@
           </div>
         </form>
         <p class="note" id="legacy-result" role="status"></p>
+      </section>
+      <section class="panel" aria-labelledby="dk-heading">
+        <div class="bar">
+          <h2 id="dk-heading">新钥匙（DK）配置与测试</h2>
+          <span class="pill" id="dk-state" data-tone="muted">未配置</span>
+        </div>
+        <form id="dk-form" autocomplete="off">
+          <div class="grid">
+            <div>
+              <label class="field-label" for="dk-mac">车机 MAC</label>
+              <input id="dk-mac" maxlength="17" spellcheck="false" placeholder="AA:BB:CC:DD:EE:FF" required>
+            </div>
+            <div>
+              <label class="field-label" for="dk-addr-type">车机地址类型</label>
+              <select id="dk-addr-type">
+                <option value="0">公开 Public</option>
+                <option value="1">随机 Random</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="dk-slot">钥匙槽位（keySlot）</label>
+              <input id="dk-slot" type="number" min="0" max="255" step="1" value="0" required>
+            </div>
+            <div>
+              <label class="field-label" for="dk-secret">DK hex</label>
+              <input id="dk-secret" type="password" maxlength="64" spellcheck="false" placeholder="已配置时可留空">
+            </div>
+          </div>
+          <p class="note" id="dk-details"></p>
+          <div class="actions">
+            <button type="submit" id="dk-save">保存并启用新钥匙</button>
+            <button type="button" id="dk-clear" class="danger">清空新钥匙</button>
+          </div>
+        </form>
+        <div class="actions">
+          <button type="button" id="dk-test">仅测新钥匙鉴权（不控车）</button>
+          <button type="button" id="use-dk" class="secondary">切换到新钥匙</button>
+          <button type="button" id="use-legacy" class="secondary">切换到老钥匙</button>
+        </div>
+        <p class="note" id="dk-result" role="status"></p>
       </section>
     </div>
 
@@ -609,6 +684,14 @@
       ble_cancelled: '控车已取消，车机蓝牙正在断开或信号已变化。',
       ble_write_failed: '蓝牙控车帧未能发出。',
       ble_ctrl_no_ack: '蓝牙控车帧已发出，回执未知。请核对车辆实际状态。',
+      dk_connect_failed: '新钥匙蓝牙连接失败，请检查车机 MAC 和地址类型。',
+      dk_subscription_failed: '无法订阅车机蓝牙通知。',
+      dk_wake_failed: '未能唤醒车机蓝牙。',
+      dk_exchange_failed: '车机随机数交换失败。',
+      dk_key_inactive: '车机未激活该钥匙槽位，请核对 keySlot。',
+      dk_auth_failed: '新钥匙鉴权未完成。',
+      dk_auth_rejected: '车机拒绝新钥匙鉴权，请核对 DK 和 keySlot。',
+      dk_write_failed: '新钥匙控车帧未能发出。',
       ble_ctrl_rejected: '车机拒绝执行该动作。'
     };
     const bleDetailText = {
@@ -668,6 +751,10 @@
     let legacyHasCreds = false;
     let lastLegacyConfigKey = '';
     let storedLegacyMac = '';
+    let activeKey = 'none';
+    let dkConfigured = false;
+    let legacyConfigured = false;
+    let lastDkConfigKey = '';
     let controlId = '';
     let controlReceipt = null;
     let bleReady = false;
@@ -675,6 +762,8 @@
     let blePairing = false;
     let bleKeyName = '';
     let bleBoundAddress = '';
+    let boundDevices = [];
+    let bleFull = false;
     let bleDevices = [];
     let lastBleConfigKey = '';
     let lastScanState = '';
@@ -692,9 +781,19 @@
       byId('legacy-upload').disabled = locked || legacyBusy;
       byId('legacy-clear-seed').disabled = locked || legacyBusy || !legacyHasSeed;
       byId('legacy-clear-creds').disabled = locked || legacyBusy || !legacyHasCreds;
-      byId('ble-pair').disabled = mutationInProgress || !bleReady;
-      byId('ble-scan').disabled = mutationInProgress || !bleReady;
-      byId('ble-unbind').disabled = mutationInProgress || !bleBoundAddress;
+      byId('dk-save').disabled = locked || legacyBusy;
+      byId('dk-clear').disabled = locked || legacyBusy || !dkConfigured;
+      document.querySelectorAll('[data-probe]').forEach(button => {
+        button.disabled = locked || legacyBusy || activeKey === 'none';
+      });
+      byId('dk-test').disabled = locked || legacyBusy || !dkConfigured;
+      byId('use-dk').disabled = locked || legacyBusy || !dkConfigured || activeKey === 'dk';
+      byId('use-legacy').disabled = locked || legacyBusy || !legacyConfigured || activeKey === 'legacy';
+      byId('ble-pair').disabled = mutationInProgress || !bleReady || (bleFull && !blePairing);
+      byId('ble-scan').disabled = mutationInProgress || !bleReady || (bleFull && !bleScanning);
+      byId('ble-manual-form').querySelector('button').disabled = mutationInProgress || bleFull;
+      byId('ble-bound-list').querySelectorAll('button').forEach(btn => btn.disabled = mutationInProgress);
+      byId('ble-list').querySelectorAll('button').forEach(btn => btn.disabled = mutationInProgress || bleFull);
       byId('auto-save').disabled = mutationInProgress;
       byId('wifi-radio-off').disabled = mutationInProgress;
       byId('ota-file').disabled = mutationInProgress || otaBusy;
@@ -727,8 +826,6 @@
         legacy.authenticated && legacy.stage === 'ready' ? '已预连就绪' :
         '已就绪';
       const tone = legacyBusy || preconnecting ? 'warn' : mode !== 'cloud_only' && legacy.ready ? 'ok' : 'muted';
-      byId('quick-legacy').textContent = '老钥匙蓝牙 · ' + status;
-      byId('quick-legacy').dataset.tone = tone;
       byId('legacy-state').textContent = status;
       byId('legacy-state').dataset.tone = tone;
       byId('control-policy').textContent = has4g ? (legacyModes[mode] || legacyModes.ble_first) : legacyModes.ble_only;
@@ -753,13 +850,40 @@
       }
     }
 
+    function renderDk(dk, legacy, family) {
+      dkConfigured = Boolean(dk.configured);
+      legacyConfigured = Boolean(legacy.carMac && legacy.hasUid && legacy.hasPwd);
+      activeKey = family || (legacyConfigured ? 'legacy' : 'none');
+      const badge = byId('active-key');
+      badge.textContent = activeKey === 'dk' ? '新钥匙 DK' : activeKey === 'legacy' ? '老钥匙 Legacy' : '未配置';
+      badge.dataset.tone = activeKey === 'none' ? 'muted' : 'ok';
+      const state = byId('dk-state');
+      state.textContent = !dkConfigured ? '未配置' : dk.state === 'ready' ? '已鉴权' :
+        dk.state && dk.state !== 'idle' ? dk.state : dk.active ? '已启用' : '已配置';
+      state.dataset.tone = dkConfigured ? 'ok' : 'muted';
+      const expiry = dk.expireTime ? new Date(dk.expireTime) : null;
+      byId('dk-details').textContent = dkConfigured ?
+        dk.dkLen + ' 字节' + (expiry && Number.isFinite(expiry.getTime()) ? ' · 到期 ' + expiry.toLocaleString('zh-CN') : '') : '';
+      const configKey = [dk.carMac, dk.carAddrType, dk.keySlot].join('|');
+      if (lastDkConfigKey !== configKey) {
+        lastDkConfigKey = configKey;
+        byId('dk-mac').value = dk.carMac || '';
+        byId('dk-addr-type').value = String(dk.carAddrType || 0);
+        byId('dk-slot').value = String(dk.keySlot || 0);
+      }
+    }
+
     function renderControl(data, has4g) {
       const control = data.control || { state: 'idle' };
       const legacy = data.legacy || {};
       renderLegacy(legacy, has4g);
+      const dk = data.dk || {};
+      renderDk(dk, legacy, data.keyFamily);
+      if (activeKey === 'dk') byId('control-policy').textContent = has4g ? legacyModes.ble_first : legacyModes.ble_only;
       const cloudReady = has4g && data.network === 'online' && configured && data.result !== 'auth_rejected';
-      const bleReady = legacy.ready && legacy.mode !== 'cloud_only';
-      canControl = !control.pending && !legacyBusy && (bleReady || (legacy.mode !== 'ble_only' && cloudReady));
+      const bleReady = activeKey === 'dk' ? dk.ready : legacy.ready && legacy.mode !== 'cloud_only';
+      canControl = !control.pending && !legacyBusy &&
+        (bleReady || ((activeKey === 'dk' || legacy.mode !== 'ble_only') && cloudReady));
       controlId = control.id || '';
       if (controlReceipt && controlId !== controlReceipt.previousId) controlReceipt = null;
       if (controlReceipt) {
@@ -812,7 +936,7 @@
         rssi.className = 'ble-dbm';
         rssi.textContent = dev.rssi + ' dBm';
         meta.append(rssi);
-        if (dev.address === bleBoundAddress || dev.addrType === 'resolved') {
+        if (boundDevices.some(d => d.mac === dev.address) || dev.addrType === 'resolved') {
           const bound = document.createElement('span');
           bound.className = 'pill';
           bound.textContent = '已绑定';
@@ -822,7 +946,7 @@
           btn.type = 'button';
           btn.className = 'secondary sm';
           btn.textContent = '绑定';
-          btn.disabled = mutationInProgress;
+          btn.disabled = mutationInProgress || bleFull;
           btn.addEventListener('click', () => bindBle(dev.address, dev.name || ''));
           meta.append(btn);
         }
@@ -845,7 +969,9 @@
       bleScanning = Boolean(ble.scanning);
       blePairing = Boolean(ble.pairing);
       bleKeyName = ble.keyName || '';
-      const prevBound = bleBoundAddress;
+      const prevBound = boundDevices.map(d => d.mac).join();
+      boundDevices = ble.devices || [];
+      bleFull = boundDevices.length >= (ble.maxDevices || 4);
       bleBoundAddress = ble.address || '';
       const autoOn = Boolean(ble.autoUnlock || ble.autoLock);
 
@@ -873,18 +999,44 @@
       byId('quick-ble-rssi').textContent = rssiStr;
       byId('quick-ble-name').textContent = bleBoundAddress ? (ble.name || bleBoundAddress) : '';
 
-      byId('ble-bound-name').textContent = bleBoundAddress ? (ble.name || '未命名设备') : '未绑定设备';
-      const tags = [];
-      if (bleBoundAddress) {
-        tags.push(bleBoundAddress);
-        if (ble.hasIrk) tags.push('IRK 已保存');
-        if (ble.connected) tags.push('已连接');
-        if (ble.saved) tags.push('已保存');
+      byId('ble-bound-title').textContent = '已绑定设备（' + boundDevices.length + ' / ' + (ble.maxDevices || 4) + '）';
+      byId('ble-full').hidden = !bleFull;
+      const list = byId('ble-bound-list');
+      list.replaceChildren();
+      for (const d of boundDevices) {
+        const row = document.createElement('div');
+        row.className = 'ble-row';
+        const info = document.createElement('div');
+        info.style.minWidth = '0';
+        info.style.overflowWrap = 'anywhere';
+        const name = document.createElement('strong');
+        name.textContent = d.name || '未命名设备';
+        info.append(name);
+        if (d.hasIrk) {
+          const tag = document.createElement('span');
+          tag.className = 'pill';
+          tag.textContent = 'IRK';
+          info.append(' ', tag);
+        }
+        const mac = document.createElement('div');
+        mac.className = 'label';
+        mac.textContent = d.mac;
+        const signal = document.createElement('div');
+        const position = d.state === 'NEAR' ? '车旁' : d.state === 'FAR' ? '远离' : '确认中';
+        signal.textContent = Number.isFinite(d.rssi) ? position + ' · ' + d.rssi + ' dBm' : '未在附近';
+        info.append(mac, signal);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'secondary sm';
+        remove.textContent = '移除';
+        remove.disabled = mutationInProgress;
+        remove.addEventListener('click', () => {
+          if (window.confirm('确认移除 ' + d.name + '（' + d.mac + '）？'))
+            send('/api/ble/unbind', JSON.stringify({ mac: d.mac }), '设备已移除。', 'ble-result');
+        });
+        row.append(info, remove);
+        list.append(row);
       }
-      byId('ble-bound-addr').textContent = bleBoundAddress
-        ? tags.join(' · ')
-        : '点击下方「开启配对模式」或在扫描列表中绑定设备';
-      byId('ble-unbind').hidden = !bleBoundAddress;
       byId('ble-rssi').textContent = rssiStr;
 
       const srcEl = byId('ble-source');
@@ -912,7 +1064,7 @@
         pairBtn.textContent = '开启配对模式';
         if (ble.pairState === 'paired' && bleBoundAddress) {
           pairNote.hidden = false;
-          pairNote.textContent = '手机配对成功，开发板已记住 IRK（' + (bleKeyName || 'QCBY-Key') + '）。';
+          pairNote.textContent = '设备配对成功（' + (bleKeyName || 'QCBY-Key') + '）。';
         } else if (ble.pairState === 'save_failed') {
           pairNote.hidden = false;
           pairNote.textContent = '配对设置保存失败，请重试。';
@@ -942,7 +1094,7 @@
         evEl.textContent = '';
       }
 
-      byId('ble-scan').textContent = bleScanning ? '停止扫描' : '扫描附近';
+      byId('ble-scan').textContent = bleScanning ? '停止扫描' : '扫描添加设备';
       const count = ble.scanCount || 0;
       if (bleScanning) {
         byId('ble-scan-detail').textContent = '正在扫描附近 BLE 广播 · ' + count + ' 个设备';
@@ -957,12 +1109,17 @@
       byId('auto-mode').textContent = !autoOn ? '未开启' : ble.dryRun ? '演练模式' : '自动控车已开启';
       byId('auto-mode').dataset.tone = !autoOn ? 'muted' : ble.dryRun ? 'warn' : 'ok';
 
-      const configKey = [bleBoundAddress, ble.autoUnlock, ble.autoLock, ble.dryRun,
+      const configKey = [Boolean(bleBoundAddress), ble.autoUnlock, ble.autoLock, ble.dryRun,
+        ble.autoLockPowerOff, ble.powerOffCmd, ble.autoLockCloseWindows, ble.closeWindowCmd,
         ble.near, ble.far, ble.cooldownSeconds, ble.signalTimeoutSeconds, ble.nearSamples].join('|');
       if (configKey !== lastBleConfigKey) {
         lastBleConfigKey = configKey;
         byId('auto-unlock').checked = Boolean(ble.autoUnlock);
         byId('auto-lock').checked = Boolean(ble.autoLock);
+        byId('auto-power').checked = Boolean(ble.autoLockPowerOff);
+        byId('auto-windows').checked = Boolean(ble.autoLockCloseWindows);
+        byId('power-cmd').value = ble.powerOffCmd === '09' ? '09' : '08';
+        byId('window-cmd').value = ble.closeWindowCmd === '0B' ? '0B' : '0C';
         byId('auto-dry-run').checked = Boolean(ble.dryRun);
         byId('auto-near').value = String(ble.near ?? -60);
         byId('auto-far').value = String(ble.far ?? -82);
@@ -971,7 +1128,7 @@
         byId('auto-near-samples').value = String(ble.nearSamples ?? 1);
       }
 
-      if (prevBound !== bleBoundAddress) renderBleDevices();
+      if (prevBound !== boundDevices.map(d => d.mac).join()) renderBleDevices();
       if (bleScanning || wasScanning || ble.scanState !== lastScanState || count !== lastScanCount) {
         lastScanState = ble.scanState || '';
         lastScanCount = count;
@@ -1060,7 +1217,7 @@
 
     function filteredLogs() {
       if (logFilter === 'err') return logEntries.filter(e => e.level === 'W' || e.level === 'E');
-      if (logFilter === 'ble') return logEntries.filter(e => e.tag === 'ble' || e.tag === 'auto');
+      if (logFilter === 'ble') return logEntries.filter(e => ['ble', 'auto', 'dk'].includes(e.tag));
       if (logFilter === 'ctrl') return logEntries.filter(e => e.tag === 'ctrl' || e.tag === '4g');
       return logEntries;
     }
@@ -1201,7 +1358,7 @@
     }
 
     function bindBle(address, name) {
-      const message = address ? '设备绑定已保存。更换绑定设备后需重新开启自动化开关。' : '已解除设备绑定。';
+      const message = address ? '设备绑定已保存。' : '已解除设备绑定。';
       return send('/api/ble/bind', JSON.stringify({ address, name }), message, 'ble-result');
     }
 
@@ -1241,6 +1398,91 @@
 
     byId('unlock').addEventListener('click', () => submitControl('unlock'));
     byId('lock').addEventListener('click', () => submitControl('lock'));
+
+    document.querySelectorAll('[data-probe]').forEach(button => button.addEventListener('click', async () => {
+      if (mutationInProgress) return;
+      const cmd = button.dataset.probe;
+      const feedback = byId('probe-result');
+      mutationInProgress = true;
+      updateButtons();
+      feedback.textContent = '正在实测 0x' + cmd + '，等待车机应答…';
+      try {
+        const response = await fetch('/api/ble/test-extra', {
+          method: 'POST', headers: { 'X-QCBY-Local': '1', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: cmd === '08' || cmd === '09' ? 'power_off' : 'close_windows', cmd }),
+          signal: AbortSignal.timeout(35000)
+        });
+        const r = await response.json();
+        if (!response.ok) {
+          feedback.textContent = response.status === 409 ? '设备正忙，请稍后重试。' : r.error || '请求失败';
+          return;
+        }
+        const status = r.status == null ? '' : 'status=' + r.status.toString(16).toUpperCase().padStart(2, '0') + ', ';
+        const message = r.ok ? '已确认' : r.status != null ? '车机拒绝' :
+          r.message === 'ble_ctrl_no_ack' ? '车机未应答' : controlReasons[r.message] || r.message;
+        feedback.textContent = r.keyFamily + ' 0x' + r.cmdHex + ' · ' + message + ' (' + status + r.elapsedMs + 'ms)';
+      } catch {
+        feedback.textContent = '未收到开发板回执，请查看事件日志并确认车辆状态。';
+      } finally {
+        mutationInProgress = false;
+        updateButtons();
+        setTimeout(update, 350);
+      }
+    }));
+
+    async function sendDk(path, body, success, test = false) {
+      if (mutationInProgress) return false;
+      mutationInProgress = true;
+      updateButtons();
+      const feedback = byId('dk-result');
+      if (test) feedback.textContent = '正在连接车机并测试鉴权…';
+      try {
+        const response = await fetch(path, {
+          method: 'POST', headers: { 'X-QCBY-Local': '1', 'Content-Type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: AbortSignal.timeout(test ? 25000 : 7000)
+        });
+        const result = await response.json();
+        const ok = response.ok && (!test || result.ok);
+        feedback.textContent = test && result.stage ?
+          (ok ? '鉴权通过' : '鉴权失败') + ' · ' + result.stage + ' · ' +
+            (ok ? '车机已通过鉴权并断开连接' : controlReasons[result.message] || result.message) +
+            ' (' + result.elapsedMs + ' ms)' : ok ? success : (result.error || '请求失败');
+        setTimeout(update, 350);
+        return ok;
+      } catch {
+        feedback.textContent = '未收到开发板回执，请检查连接或查看测试日志。';
+        setTimeout(update, 350);
+        return false;
+      } finally {
+        mutationInProgress = false;
+        updateButtons();
+      }
+    }
+
+    byId('dk-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const carMac = byId('dk-mac').value.trim().toUpperCase();
+      const secret = byId('dk-secret');
+      const dk = secret.value.trim();
+      if (!/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(carMac) ||
+          (dk ? !/^(?:[a-f0-9]{2}){1,32}$/i.test(dk) : !dkConfigured)) {
+        byId('dk-result').textContent = '请检查车机 MAC 和 DK hex（2–64 个十六进制字符，须为偶数）。';
+        return;
+      }
+      if (await sendDk('/api/dk/config', {
+        carMac, carAddrType: Number(byId('dk-addr-type').value), keySlot: byId('dk-slot').valueAsNumber, dk
+      }, '新钥匙已保存并启用。')) secret.value = '';
+    });
+    byId('dk-clear').addEventListener('click', async () => {
+      if (window.confirm('确认清空新钥匙？') && await sendDk('/api/dk/clear', undefined, '新钥匙已清空。')) {
+        byId('dk-secret').value = '';
+      }
+    });
+    byId('dk-test').addEventListener('click', () => sendDk('/api/dk/test-auth', undefined, '', true));
+    byId('use-dk').addEventListener('click', () => sendDk('/api/key-family', {family: 'dk'}, '已切换到新钥匙。'));
+    byId('use-legacy').addEventListener('click', () =>
+      sendDk('/api/key-family', {family: 'legacy'}, '已切换到老钥匙。'));
 
     async function saveLegacy(path, body, uploading, message) {
       if (mutationInProgress || (path === 'disconnect' ? !legacyConnected : legacyBusy)) return false;
@@ -1323,7 +1565,6 @@
       const msg = action === 'start' ? '已开始扫描附近 BLE 广播（约 15 秒）。' : '已停止扫描。';
       send('/api/ble/scan', action, msg, 'ble-result');
     });
-    byId('ble-unbind').addEventListener('click', () => bindBle('', ''));
     byId('ble-manual-form').addEventListener('submit', async event => {
       event.preventDefault();
       const address = byId('ble-manual-addr').value.trim().toUpperCase();
@@ -1348,7 +1589,7 @@
       const signalTimeout = Number.parseInt(byId('auto-timeout').value, 10);
       const nearSamples = Number.parseInt(byId('auto-near-samples').value, 10);
       if ((autoUnlock || autoLock) && !bleBoundAddress) {
-        byId('auto-result').textContent = '请先在蓝牙设备区域绑定车辆。';
+        byId('auto-result').textContent = '请先绑定手机、手表或固定 MAC 设备。';
         return;
       }
       if (!Number.isInteger(near) || !Number.isInteger(far) || near < -100 || near > -20 || far < -110 || far >= near) {
@@ -1359,8 +1600,8 @@
         byId('auto-result').textContent = '冷却时间须在 5 到 3600 秒之间。';
         return;
       }
-      if (!Number.isInteger(signalTimeout) || signalTimeout < 12 || signalTimeout > 300) {
-        byId('auto-result').textContent = '信号丢失重置时间须在 12 到 300 秒之间。';
+      if (!Number.isInteger(signalTimeout) || signalTimeout < 8 || signalTimeout > 300) {
+        byId('auto-result').textContent = '信号丢失超时时间须在 8 到 300 秒之间。';
         return;
       }
       if (!Number.isInteger(nearSamples) || nearSamples < 1 || nearSamples > 3) {
@@ -1370,7 +1611,12 @@
       const note = (autoUnlock || autoLock) && dryRun
         ? '自动化设置已保存（当前为演练模式，仅记录不下发指令）。'
         : '自动化设置已保存。';
-      send('/api/ble/config', JSON.stringify({ autoUnlock, autoLock, dryRun, near, far, cooldown, signalTimeout, nearSamples }), note, 'auto-result');
+      const autoLockPowerOff = byId('auto-power').checked;
+      const autoLockCloseWindows = byId('auto-windows').checked;
+      const powerOffCmd = byId('power-cmd').value;
+      const closeWindowCmd = byId('window-cmd').value;
+      send('/api/ble/config', JSON.stringify({ autoUnlock, autoLock, dryRun, near, far, cooldown, signalTimeout,
+        nearSamples, autoLockPowerOff, powerOffCmd, autoLockCloseWindows, closeWindowCmd }), note, 'auto-result');
     });
     byId('token-form').addEventListener('submit', event => {
       event.preventDefault();

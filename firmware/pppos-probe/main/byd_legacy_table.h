@@ -33,7 +33,7 @@ void byd_legacy_get_config(byd_legacy_config_status_t *out);
 esp_err_t byd_legacy_update_config(char *body);
 esp_err_t byd_legacy_clear(bool seed, bool credentials);
 esp_err_t byd_legacy_upload(int (*receive)(void *, uint8_t *, size_t), void *ctx, size_t length, uint8_t sha256[32]);
-esp_err_t byd_legacy_open_key(byd_legacy_key_t *key);
+esp_err_t byd_legacy_open_key(byd_legacy_key_t *key, bool manual_probe);
 void byd_legacy_close_key(void);
 // These operations are valid while the executor holds the open key.
 bool byd_legacy_get_gatt(byd_legacy_gatt_t *out);

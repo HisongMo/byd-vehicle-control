@@ -50,13 +50,25 @@ DEVICE_DEFAULT = {
     "mod": "Xiaomi",
 }
 
-DK_KEYS = ("dk", "bluetoothDk", "watchBlueToothKey", "empowerBluetoothKey")
+DK_KEYS = ("dk", "dkey", "dKey", "digitalKey", "bluetoothDk", "watchDk",
+           "watchBlueToothKey", "empowerBluetoothKey")
+SLOT_KEYS = ("empowerBluetoothKeyNo", "keyNumber", "keyNo", "bluetoothKeyNo", "dkSlot", "keySlot")
 PWD_KEYS = ("blueToothPassword", "bluetoothPassword", "btPassword", "shared_bt_password")
 PROTO_KEYS = ("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
-MAC_KEYS = ("bluetoothMacAddress", "btMacAddress")
+STATE_KEYS = ("authBluetoothProtocolState",)
+EXPIRY_KEYS = ("empowerExpireTime", "keyValidTo", "expireTime")
+MAC_KEYS = ("bluetoothMacAddress", "btMacAddress", "macAddress", "bleMac", "carMac")
+MODEL_KEYS = ("modelName", "model", "seriesName")
+VIN_KEYS = ("vin", "VIN", "vehicleVin")
+DK_UNISSUED_MESSAGE = "检测到新钥匙车型，但云端暂未下发蓝牙钥匙（请先在比亚迪官方 APP 的蓝牙钥匙/授权详情中开启授权后重试）"
 PHONE_KEYS = (
     "shared_bt_phone", "phone", "mobile", "phoneNo", "userPhone", "mobilePhone",
     "bluetoothPhone", "btPhone", "account", "username", "phoneNumber",
+)
+DIAGNOSTIC_KEYS = frozenset(
+    DK_KEYS + SLOT_KEYS + PWD_KEYS + PROTO_KEYS + STATE_KEYS + EXPIRY_KEYS + MAC_KEYS
+    + PHONE_KEYS + MODEL_KEYS + VIN_KEYS
+    + ("watchBlueToothKeyStatInfo", "watchBluetoothDto", "watchBluetoothInfo")
 )
 PHONE_RE = re.compile(r"(?<!\d)1\d{10}(?!\d)")
 HEX28_RE = re.compile(r"^[0-9A-Fa-f]{28}$")
@@ -542,10 +554,10 @@ class WatchApiClient:
             raise WatchApiError(f"请求比亚迪云端失败：{exc}") from exc
 
     @staticmethod
-    def _safe_json(text: str) -> dict[str, Any] | None:
+    def _safe_json(text: str, *, allow_list: bool = False) -> dict[str, Any] | list[Any] | None:
         try:
             parsed = json.loads(text or "{}")
-            return parsed if isinstance(parsed, dict) else None
+            return parsed if isinstance(parsed, dict) or (allow_list and isinstance(parsed, list)) else None
         except Exception:
             return None
 
@@ -581,7 +593,7 @@ class WatchApiClient:
             out["respondData"] = rd_in
         return out
 
-    def _business(self, raw: str, aes_key: str) -> dict[str, Any]:
+    def _business(self, raw: str, aes_key: str, *, allow_list: bool = False) -> dict[str, Any] | list[Any]:
         res = self._unwrap(raw)
         code = "" if res.get("code") is None else str(res.get("code"))
         if code and code != "0":
@@ -591,7 +603,8 @@ class WatchApiClient:
         if not rd:
             return {}
         plain = WatchCipher.aes256_cbc_decrypt_b64key(rd, aes_key)
-        return self._safe_json(plain) or {}
+        parsed = self._safe_json(plain, allow_list=allow_list)
+        return {} if parsed is None else parsed
 
     def _body_watch_info(self, extra: dict[str, str] | None = None) -> str:
         tm: dict[str, str] = {
@@ -716,70 +729,161 @@ class WatchApiClient:
                 setattr(self, attr, str(val))
         return info
 
-    def vehicle_info(self) -> dict[str, Any]:
+    def vehicle_info(self) -> dict[str, Any] | list[Any]:
         if not self.encry_token:
             raise WatchApiError("缺少手表会话令牌")
-        return self._business(self._post(self.P_VEHICLE, self._body_login_params()), self.encry_token)
+        return self._business(self._post(self.P_VEHICLE, self._body_login_params()), self.encry_token, allow_list=True)
 
-    def watch_blue_info(self) -> dict[str, Any]:
+    def watch_blue_info(self) -> dict[str, Any] | list[Any]:
         if not self.encry_token:
             raise WatchApiError("缺少手表会话令牌")
-        return self._business(self._post(self.P_BLUE, self._body_login_params()), self.encry_token)
+        return self._business(self._post(self.P_BLUE, self._body_login_params()), self.encry_token, allow_list=True)
 
 
-def extract_watch_material(vehicle_info: dict[str, Any] | None, blue_info: dict[str, Any] | None) -> dict[str, Any] | None:
-    def deep_str(root: Any, keys: tuple[str, ...]) -> str:
-        hits: list[str] = []
+def normalize_dk(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"[\s:-]+", "", raw)
+    return cleaned.lower() if re.fullmatch(r"(?:[0-9a-fA-F]{2}){1,32}", cleaned) else ""
 
-        def walk(node: Any, depth: int) -> None:
-            if node is None or depth > 6:
-                return
-            if isinstance(node, dict):
-                for k in keys:
-                    if k not in node:
-                        continue
-                    v = node.get(k)
-                    s = "" if v is None else str(v).strip()
-                    if s and s.lower() != "null" and s != "0":
-                        if s not in hits:
-                            hits.append(s)
-                    elif (k.startswith("auth") or "Protocol" in k) and s:
-                        if s not in hits:
-                            hits.append(s)
-                for val in node.values():
-                    walk(val, depth + 1)
-            elif isinstance(node, list):
-                for item in node:
-                    walk(item, depth + 1)
 
-        walk(root, 0)
-        return hits[0] if hits else ""
+def normalize_dk_mac(raw: Any) -> str:
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-fA-F:\s-]+", raw):
+        return ""
+    mac = normalize_mac(raw)
+    return "" if mac == "FF:FF:FF:FF:FF:FF" else mac
 
-    dk = deep_str(vehicle_info, DK_KEYS) or deep_str(blue_info, DK_KEYS)
-    pwd_raw = deep_str(vehicle_info, PWD_KEYS) or deep_str(blue_info, PWD_KEYS)
-    proto = deep_str(vehicle_info, PROTO_KEYS) or deep_str(blue_info, PROTO_KEYS)
-    mac_raw = deep_str(vehicle_info, MAC_KEYS) or deep_str(blue_info, MAC_KEYS)
-    phone_direct = re.sub(r"\D+", "", deep_str(vehicle_info, PHONE_KEYS) or deep_str(blue_info, PHONE_KEYS))
 
-    family = "dk" if dk else ("legacy" if (pwd_raw or proto == "0") else "")
-    if not family:
-        return None
+def parse_uint(raw: Any, maximum: int) -> int | None:
+    if isinstance(raw, str):
+        digits = raw.strip()
+        if not re.fullmatch(r"[0-9]+", digits):
+            return None
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > len(str(maximum)):
+            return None
+        raw = int(digits)
+    return raw if type(raw) is int and 0 <= raw <= maximum else None
 
-    cands: list[str] = []
-    if valid_phone(phone_direct):
-        cands.append(phone_direct)
-    for src in (vehicle_info, blue_info):
-        if src is not None:
-            for match in PHONE_RE.findall(json.dumps(src, ensure_ascii=False)):
-                if match not in cands:
-                    cands.append(match)
-    effective_phone = phone_direct if valid_phone(phone_direct) else (cands[0] if cands else "")
+
+def parse_expire_ms(raw: Any) -> int | None:
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
+    return parse_uint(raw, 2**53 - 1)
+
+
+def _watch_records(payload: Any):
+    pending = [payload]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            yield node
+            pending.extend(reversed(node.values()))
+        elif isinstance(node, list):
+            pending.extend(reversed(node))
+
+
+def _first_watch_value(records, keys, parse):
+    for record in records:
+        for key in keys:
+            if key in record:
+                value = parse(record[key])
+                if value is not None and value != "":
+                    return value
+    return None
+
+
+def _watch_text(raw: Any) -> str:
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def extract_watch_material(vehicle_info: Any, blue_info: Any) -> dict[str, Any]:
+    vehicle = list(_watch_records(vehicle_info))
+    blue = list(_watch_records(blue_info))
+    records = vehicle + blue
+
+    # Prefer the issuing record for DK details, then the rest of that response.
+    dk = ""
+    dk_records = records
+    for source, other in ((vehicle, blue), (blue, vehicle)):
+        for record in source:
+            dk = _first_watch_value([record], DK_KEYS, normalize_dk) or ""
+            if dk:
+                dk_records = [record] + [entry for entry in source if entry is not record] + other
+                break
+        if dk:
+            break
+
+    byte_value = lambda raw: parse_uint(raw, 255)
+    slot = _first_watch_value(dk_records, SLOT_KEYS, byte_value)
+    protocol = _first_watch_value(dk_records, PROTO_KEYS, byte_value)
+    reports_dk = any(byte_value(record.get(key)) == 1 for record in records for key in PROTO_KEYS)
+    if not dk and reports_dk:
+        protocol = 1
+    protocol_state = _first_watch_value(dk_records, STATE_KEYS, byte_value)
+    pwd = _first_watch_value(records, PWD_KEYS, lambda raw: resolve_pwd28_hex(_watch_text(raw))) or ""
+    dk_fields = [record[key] for record in records for key in DK_KEYS if key in record]
+    empty_dk = any(value is None or (isinstance(value, str) and value.strip().lower() in ("", "null"))
+                   for value in dk_fields)
+    if dk:
+        family = "dk"
+    elif pwd:
+        family = "legacy"
+    elif protocol == 1 or empty_dk:
+        family = "dk_unissued"
+    else:
+        family = "unknown"
+
+    parse_mac = normalize_dk_mac if dk else lambda raw: normalize_mac(_watch_text(raw))
+    mac = _first_watch_value(dk_records, MAC_KEYS, parse_mac) or ""
+    expiry = _first_watch_value(dk_records, EXPIRY_KEYS, parse_expire_ms)
+    expiry_text = _first_watch_value(dk_records, EXPIRY_KEYS, lambda raw: (
+        raw.strip() if isinstance(raw, str) and re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}[Tt 0-9:.+Zz-]*", raw.strip())
+        else ""
+    )) if expiry is None else None
+    direct_phone = _first_watch_value(
+        records, PHONE_KEYS, lambda raw: re.sub(r"\D+", "", str(raw)) if type(raw) in (str, int) else ""
+    )
+    cands = [direct_phone] if valid_phone(direct_phone) else []
+    if family == "legacy":
+        for src in (vehicle_info, blue_info):
+            if src is not None:
+                for match in PHONE_RE.findall(json.dumps(src, ensure_ascii=False)):
+                    if match not in cands:
+                        cands.append(match)
+
+    # Only known schema keys and parsed scalars are safe to copy into diagnostics.
+    vin = _first_watch_value(records, VIN_KEYS, _watch_text) or ""
+    diagnostics = {
+        "vehicleInfoKeys": sorted({key for record in vehicle for key in record.keys() & DIAGNOSTIC_KEYS}),
+        "watchBlueInfoKeys": sorted({key for record in blue for key in record.keys() & DIAGNOSTIC_KEYS}),
+        "authBluetoothProtocol": protocol,
+        "authBluetoothProtocolState": protocol_state,
+        "hasDkField": bool(dk_fields),
+        "hasDk": bool(dk),
+        "dkHexLen": len(dk),
+        "hasKeySlot": slot is not None,
+        "keySlot": slot,
+        "hasMac": bool(mac),
+        "hasLegacyPwd": bool(pwd),
+        "hasPhone": bool(cands),
+        "vinLength": len(vin),
+    }
     return {
+        "keyFamily": family,
         "family": family,
-        "carMac": normalize_mac(mac_raw),
-        "password28Hex": resolve_pwd28_hex(pwd_raw),
-        "ownerPhone": effective_phone,
+        "carMac": mac,
+        "dk": dk,
+        "dkHexLen": len(dk),
+        "keySlot": slot,
+        "protocol": (protocol or 1) if dk else protocol,
+        "expireTime": expiry,
+        "expireTimeText": expiry_text,
+        "modelName": _first_watch_value(records, MODEL_KEYS, _watch_text),
+        "password28Hex": pwd,
+        "ownerPhone": cands[0] if cands else "",
         "phoneCandidates": cands,
+        "diagnostics": diagnostics,
     }
 
 
@@ -964,7 +1068,6 @@ class WatchQrSessionManager:
                         continue
 
                     self._update(my_gen, message="正在拉取车辆蓝牙钥匙资料…", error=False)
-                    material = None
                     for _ in range(3):
                         if not self._is_current(my_gen, stop_ev):
                             return
@@ -977,26 +1080,28 @@ class WatchQrSessionManager:
                         except Exception:
                             w = None
                         material = extract_watch_material(v, w)
-                        if material is not None:
+                        if material["keyFamily"] != "unknown":
                             break
                         stop_ev.wait(1.5)
 
-                    if material is None:
-                        self._update(
-                            my_gen,
-                            state="error",
-                            error=True,
-                            qrSvg="",
-                            message="授权已确认，但云端未返回可用蓝牙钥匙资料，请先在官方 App 开通蓝牙钥匙后再试。",
-                        )
-                        return
+                    family = material["keyFamily"]
+                    success = family in ("dk", "legacy")
+                    messages = {
+                        "dk": "扫码成功！已自动获取新钥匙资料，请核对后一键写入开发板。",
+                        "legacy": "扫码成功！已自动获取老钥匙资料，请核对后一键写入开发板。",
+                        "dk_unissued": DK_UNISSUED_MESSAGE,
+                        "unknown": "授权已确认，但云端未返回可用蓝牙钥匙资料，请先在官方 App 开通蓝牙钥匙后再试。",
+                    }
+                    message = messages[family]
+                    if family == "dk" and material["keySlot"] is None:
+                        message += "云端未返回密钥槽位，请手动填写后再写入。"
                     self._update(
                         my_gen,
-                        state="success",
-                        error=False,
+                        state="success" if success else "error",
+                        error=not success,
                         qrSvg="",
                         material=material,
-                        message="扫码成功！已自动获取老钥匙资料，请核对后一键写入开发板。",
+                        message=message,
                     )
                     return
                 finally:

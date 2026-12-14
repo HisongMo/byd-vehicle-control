@@ -147,4 +147,5 @@ pre { color: var(--text); overflow: auto; max-height: 180px; white-space: pre-wr
 .cand-chip { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--edge); background: var(--surface); color: var(--text); cursor: pointer; font-size: 13px; }
 .cand-chip:hover { border-color: var(--accent); }
 .key-form #push-result { margin-top: 14px; }
+.key-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
 .connected .actions { margin-top: 0; }
