@@ -1184,7 +1184,7 @@ def push_legacy_key_to_board(
     seed_uploaded = False
     if not legacy_before.get("hasSeed"):
         if seed_path is None or not seed_path.is_file():
-            raise RuntimeError("开发板缺少种子表，且未找到内置 bydseed.bin。")
+            raise RuntimeError("旧版开发板固件缺少种子表，且当前助手未内置 bydseed.bin；请先升级无种子表固件。")
         seed_bytes = seed_path.read_bytes()
         if len(seed_bytes) != SEED_SIZE or seed_bytes[:8] != SEED_MAGIC:
             raise RuntimeError("内置 bydseed.bin 校验失败。")
@@ -1221,11 +1221,13 @@ def push_legacy_key_to_board(
     legacy_after = verified.get("legacy") or {}
     if not legacy_after.get("ready") or normalize_mac(str(legacy_after.get("carMac") or "")) != mac:
         raise RuntimeError("已写入开发板，但回读校验未就绪，请检查开发板状态。")
+    seed_mode = str(legacy_after.get("seedMode") or ("builtin" if legacy_after.get("seedSize") == 0 else "table"))
     return {
         "ok": True,
         "ready": True,
         "mode": str(legacy_after.get("mode") or mode),
         "hasSeed": bool(legacy_after.get("hasSeed")),
+        "seedMode": seed_mode,
         "seedUploaded": seed_uploaded,
         "partition": str((verified.get("firmware") or {}).get("partition") or ""),
     }

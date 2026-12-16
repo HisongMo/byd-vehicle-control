@@ -319,7 +319,7 @@
                   <option value="0B">0x0B（备选）</option>
                 </select>
               </label>
-              <p class="note">实测关车窗仅在整车熄火后生效；若担心离车未熄火，建议同时开启「锁车前自动熄火」（自动按 熄火 → 锁车 → 关车窗 单连接顺序执行）。熄火未确认仍会尝试锁车，仅在蓝牙锁车成功后关窗。</p>
+              <p class="note"><strong style="color:var(--danger);font-weight:700">实测关车窗仅在整车熄火后生效；</strong>若担心离车未熄火，建议同时开启「锁车前自动熄火」（自动按 熄火 → 锁车 → 关车窗 单连接顺序执行）。熄火未确认仍会尝试锁车，仅在蓝牙锁车成功后关窗。</p>
             </div>
             <label class="switch-row" for="auto-dry-run">
               <span>仅记录演练（不下发指令）<span class="switch-desc">仅记录拟触发事件与信号，便于现场调阈值</span></span>
@@ -388,9 +388,10 @@
             <div>
               <label class="field-label" for="legacy-addr-type">车机地址类型</label>
               <select id="legacy-addr-type">
-                <option value="0">公开（Public）</option>
-                <option value="1">随机（Random）</option>
+                <option value="0">公开（Public · 推荐默认）</option>
+                <option value="1">随机（Random · 仅连不上时切）</option>
               </select>
+              <p class="label" style="margin-top:4px">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
             </div>
           </div>
           <label class="field-label" for="legacy-mac">车机 MAC</label>
@@ -417,16 +418,12 @@
             <button type="button" id="legacy-disconnect" disabled>断开车机</button>
           </div>
         </form>
-        <form id="legacy-seed-form" class="legacy-storage">
-          <label class="field-label" for="legacy-file">种子表 bydseed.bin（262,272 B）</label>
-          <input id="legacy-file" type="file" accept=".bin,application/octet-stream">
-          <p class="note" id="legacy-seed-state">未上传</p>
+        <div class="legacy-storage">
+          <p class="note" id="legacy-seed-state">老钥匙密钥派生：已内置实时算法（无需 bydseed.bin）</p>
           <div class="actions">
-            <button type="submit" id="legacy-upload">上传种子表</button>
-            <button type="button" id="legacy-clear-seed" class="danger">清空种子表</button>
             <button type="button" id="legacy-clear-creds" class="danger">清空凭据</button>
           </div>
-        </form>
+        </div>
         <p class="note" id="legacy-result" role="status"></p>
       </section>
       <section class="panel" aria-labelledby="dk-heading">
@@ -443,9 +440,10 @@
             <div>
               <label class="field-label" for="dk-addr-type">车机地址类型</label>
               <select id="dk-addr-type">
-                <option value="0">公开 Public</option>
-                <option value="1">随机 Random</option>
+                <option value="0">公开（Public · 推荐默认）</option>
+                <option value="1">随机（Random · 仅连不上时切）</option>
               </select>
+              <p class="label" style="margin-top:4px">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
             </div>
             <div>
               <label class="field-label" for="dk-slot">钥匙槽位（keySlot）</label>
@@ -664,8 +662,8 @@
       dry_run_recorded: '仅演练记录，未向网关下发指令。',
       queue_expired: '指令未能及时开始，已取消。',
       mode_changed: '控车策略已变更，已取消发送。',
-      ble_not_ready: '请检查老钥匙种子表和凭据。',
-      ble_seed_invalid: '种子表的认证帧格式不正确，请重新上传。',
+      ble_not_ready: '请检查老钥匙车机 MAC 和凭据。',
+      ble_seed_invalid: '老钥匙内置认证帧校验异常，请重新刷写固件。',
       ble_radio_busy: '暂时无法借用蓝牙连接。',
       ble_connect: '未能找到或连接车机。',
       ble_disc_svc: '未能发现车机蓝牙服务。',
@@ -680,7 +678,7 @@
       ble_ka_invalid: '车机密钥协商失败。',
       ble_auth_write: '未能发送车机鉴权指令。',
       ble_auth_timeout: '未能及时完成车机鉴权。',
-      ble_auth_fail: '车机鉴权失败，请核对种子表和凭据。',
+      ble_auth_fail: '车机鉴权失败，请核对手机号和蓝牙密码。',
       ble_cancelled: '控车已取消，车机蓝牙正在断开或信号已变化。',
       ble_write_failed: '蓝牙控车帧未能发出。',
       ble_ctrl_no_ack: '蓝牙控车帧已发出，回执未知。请核对车辆实际状态。',
@@ -778,8 +776,6 @@
       byId('lock').disabled = byId('unlock').disabled;
       byId('legacy-save').disabled = locked || legacyBusy;
       byId('legacy-disconnect').disabled = mutationInProgress || !legacyConnected;
-      byId('legacy-upload').disabled = locked || legacyBusy;
-      byId('legacy-clear-seed').disabled = locked || legacyBusy || !legacyHasSeed;
       byId('legacy-clear-creds').disabled = locked || legacyBusy || !legacyHasCreds;
       byId('dk-save').disabled = locked || legacyBusy;
       byId('dk-clear').disabled = locked || legacyBusy || !dkConfigured;
@@ -830,7 +826,10 @@
       byId('legacy-state').dataset.tone = tone;
       byId('control-policy').textContent = has4g ? (legacyModes[mode] || legacyModes.ble_first) : legacyModes.ble_only;
       byId('legacy-seed-state').textContent = legacyHasSeed ?
-        '种子表已就绪 · ' + numberFormat.format(legacy.seedSize) + ' B' : '尚未载入种子表';
+        (legacy.seedMode === 'builtin' || !legacy.seedSize ?
+          '老钥匙密钥派生：已内置实时算法（无需 bydseed.bin）' :
+          '种子表已就绪 · ' + numberFormat.format(legacy.seedSize) + ' B') :
+        '老钥匙内置算法自检未通过';
       byId('legacy-creds').textContent = '手机号' + (legacy.hasUid ? '已保存' : '未配置') +
         ' · 蓝牙密码' + (legacy.hasPwd ? '已保存' : '未配置');
       const addrType = String(legacy.carAddrType || 0);
@@ -1489,7 +1488,7 @@
       mutationInProgress = true;
       updateButtons();
       const feedback = byId('legacy-result');
-      if (uploading) feedback.textContent = '正在上传和校验种子表…';
+      if (uploading) feedback.textContent = '正在提交数据…';
       try {
         const response = await fetch('/api/legacy/' + path, {
           method: 'POST',
@@ -1502,7 +1501,7 @@
         return response.ok && result.ok;
       } catch {
         feedback.textContent = path === 'disconnect' ?
-          '未收到开发板回执，请刷新查看车机蓝牙状态。' : '未收到开发板回执，请核对当前设置和种子表状态。';
+          '未收到开发板回执，请刷新查看车机蓝牙状态。' : '未收到开发板回执，请核对当前老钥匙设置。';
         await update();
         return false;
       } finally {
@@ -1534,18 +1533,6 @@
     });
     byId('legacy-disconnect').addEventListener('click', () =>
       saveLegacy('disconnect', '', false, '车机蓝牙已断开。'));
-    byId('legacy-seed-form').addEventListener('submit', async event => {
-      event.preventDefault();
-      const file = byId('legacy-file').files?.[0];
-      if (!file || file.size !== 262272) {
-        byId('legacy-result').textContent = '请选择 262,272 B 的 bydseed.bin 文件。';
-        return;
-      }
-      if (await saveLegacy('seed', file, true, '种子表已上传并通过校验。')) byId('legacy-file').value = '';
-    });
-    byId('legacy-clear-seed').addEventListener('click', () => {
-      if (window.confirm('确认清空种子表？')) return saveLegacy('clear', 'target=seed', false, '种子表已清空。');
-    });
     byId('legacy-clear-creds').addEventListener('click', async () => {
       if (window.confirm('确认清空老钥匙手机号和蓝牙密码？') &&
           await saveLegacy('clear', 'target=creds', false, '老钥匙凭据已清空。')) {

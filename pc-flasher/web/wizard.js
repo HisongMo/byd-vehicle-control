@@ -527,7 +527,9 @@ async function pushKey() {
     password28Hex: $("key-pwd").value.trim(),
     bleOnly: $("key-ble-only").checked,
   });
-  const seedHint = res.seedUploaded ? "（已自动补传通用 bydseed.bin）" : "（板端种子表已就绪，跳过重传）";
+  const seedHint = res.seedUploaded ? "（已自动补传通用 bydseed.bin）"
+    : res.seedMode === "builtin" ? "（固件已内置密钥派生，无需 bydseed.bin）"
+    : "（板端种子表已就绪，跳过重传）";
   const box = $("push-result");
   box.textContent = `老钥匙已写入开发板并验证就绪！模式：${res.mode}${seedHint}`;
   box.hidden = false;
@@ -680,6 +682,9 @@ async function init() {
     const info = await api("info");
     state.token = info.csrfToken;
     state.bundles = info.bundles;
+    state.hasSeedBundle = info.hasSeedBundle !== false;
+    if ($("seed-option")) $("seed-option").hidden = !state.hasSeedBundle;
+    if (!state.hasSeedBundle && $("seed")) $("seed").checked = false;
     state.lanUser = info.lanUser || "admin";
     $("lan-user").textContent = state.lanUser;
     $("version").textContent = `v${info.version}`;

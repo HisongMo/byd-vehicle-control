@@ -1,5 +1,6 @@
 package com.qcby.vehiclecontrol.legacy
 
+import org.json.JSONObject
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -8,6 +9,7 @@ import com.google.zxing.qrcode.QRCodeReader
 object WatchQrUnitTest {
     @JvmStatic
     fun main(args: Array<String>) {
+        checkProtocolSummary()
         // 1. WatchCipher fixed vectors
         val cipherErr = WatchCipher.selftest()
         require(cipherErr.isEmpty()) { "WatchCipher selftest failed: $cipherErr" }
@@ -57,5 +59,43 @@ object WatchQrUnitTest {
             require(decoded == payload) { "QR decode mismatch: expected=$payload got=$decoded" }
         }
         println("WATCH_QR_UNIT_PASS cipher=5/5 wrapDevice=OK pwdNorm=OK qrZxingDecode=${payloads.size}/${payloads.size}")
+    }
+
+    private fun checkProtocolSummary() {
+        val secret = "AABBCCDDEEFF11223344556677889900"
+        val password = "0123456789ABCDEF0123456789AB"
+        val vehicle = JSONObject("""{
+            "watchBlueToothKeyStatInfo":{"dk":"$secret","empowerBluetoothKeyNo":0},
+            "authBluetoothProtocol":1,"authBluetoothProtocolState":0,
+            "bluetoothMacAddress":"aabbccddeeff","empowerExpireTime":"1799999999000",
+            "vin":"VIN_PRIVATE","phone":"13812345678","token":"TOKEN_PRIVATE",
+            "blueToothPassword":"$password"
+        }""")
+        val status = JSONObject("""{"dk":"","keySlot":null}""")
+        val result = checkNotNull(WatchKeyExtractor.extract(vehicle, status))
+        check(result.keyFamily == "dk" && result.dkHexLen == 32 && result.keySlot == 0)
+        check(result.carMac == "AA:BB:CC:DD:EE:FF" && result.expireTime == 1799999999000L)
+        check(result.phoneCandidates.isEmpty() && result.password28Hex.isEmpty())
+        val summary = JSONObject(result.diagnosticsJson)
+        check(summary.getInt("state") == 0 && summary.getInt("protocol") == 1)
+        check(summary.getInt("vinLen") == 11 && summary.getInt("keySlot") == 0)
+        for (value in listOf(secret, password, "13812345678", "VIN_PRIVATE", "TOKEN_PRIVATE",
+            result.carMac, "aabbccddeeff")) {
+            check(!result.diagnosticsJson.contains(value, ignoreCase = true))
+            check(!result.toString().contains(value, ignoreCase = true))
+        }
+        for (name in listOf("dkey", "dKey", "digitalKey", "bluetoothDk", "watchDk")) {
+            val blue = JSONObject("""{"watchBluetoothDto":[{"$name":"ff","keyNo":"255"}]}""")
+            val scan = checkNotNull(WatchKeyExtractor.extract(status, blue))
+            check(scan.keyFamily == "dk" && scan.dkHexLen == 2 && scan.keySlot == 255)
+        }
+        check(WatchKeyExtractor.extract(status, null)?.family == "dk_unissued")
+        check(WatchKeyExtractor.extract(null, JSONObject().put("authBluetoothProtocol", 1))?.family == "dk_unissued")
+        for (invalid in listOf("abc", "aa bb", "zz", "00".repeat(33))) {
+            check(WatchKeyExtractor.extract(JSONObject().put("dk", invalid), null)?.family == "unknown")
+        }
+        vehicle.remove("watchBlueToothKeyStatInfo")
+        val legacy = checkNotNull(WatchKeyExtractor.extract(vehicle, status))
+        check(legacy.family == "legacy" && legacy.password28Hex == password && legacy.ownerPhone == "13812345678")
     }
 }

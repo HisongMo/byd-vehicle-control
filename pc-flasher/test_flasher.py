@@ -18,7 +18,6 @@ from flasher_app import LocalServer, Wizard, self_check
 from hardware import EspTool, OperationError, PortAnchor, UsbSetup, encode_wifi, log, open_serial, validate_admin_url
 
 
-PORT, OTHER_PORT, THIRD_PORT, RESET_PORT = (f"COM{n}" for n in range(90001, 90005))
 BUNDLE_DIR = RESOURCE_ROOT / "firmware-bundles"
 SSID = '家里 Wi-Fi "客厅"'
 PASSWORD = "mock-password-3921"
@@ -28,7 +27,7 @@ AP_PASSWORD = "mock-hotspot-7432"
 ADDRESS = "http://192.168.50.11/"
 
 
-def device(port=PORT, vid=0x303A, pid=0x1001, serial_number="MOCK-123", location="1-3"):
+def device(port="COM8", vid=0x303A, pid=0x1001, serial_number="MOCK-123", location="1-3"):
     return SimpleNamespace(device=port, description="USB JTAG/serial", vid=vid, pid=pid,
                            serial_number=serial_number, location=location)
 
@@ -88,15 +87,16 @@ class BundleTests(unittest.TestCase):
         self.bundles = FirmwareBundles(BUNDLE_DIR)
 
     def test_all_original_firmware_verified(self):
-        self.assertEqual(self.bundles.verify_all(), 13)
-        self.assertEqual(len(list(BUNDLE_DIR.rglob("*.bin"))), 13)
-        self.assertEqual(self.bundles.seed["offset"], "0x350000")
+        self.assertEqual(self.bundles.verify_all(), 12)
+        self.assertEqual(len(list(BUNDLE_DIR.rglob("*.bin"))), 12)
+        self.assertIsNone(self.bundles.seed)
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             self.assertEqual(self_check(), 0)
         result = json.loads(stdout.getvalue())
-        self.assertEqual(result["firmwareBinaries"], 13)
-        self.assertEqual(result["seedHeader"], "BYDSEED1")
+        self.assertEqual(result["firmwareBinaries"], 12)
+        self.assertEqual(result["seedMode"], "builtin")
+        self.assertFalse(result["seedRequired"])
 
     def test_size_hash_and_seed_header_fail_independently(self):
         scratch = RESOURCE_ROOT / ".build"
@@ -116,11 +116,16 @@ class BundleTests(unittest.TestCase):
                 bundles.verify_all()
             image.write_bytes(raw)
             seed = copy / "bydseed.bin"
-            invalid_header = b"BADSEED!" + seed.read_bytes()[8:]
+            invalid_header = b"BADSEED!" + bytes(262264)
             seed.write_bytes(invalid_header)
             manifest_path = copy / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["seed"]["sha256"] = hashlib.sha256(invalid_header).hexdigest()
+            manifest["seed"] = {
+                "path": "bydseed.bin",
+                "offset": "0x350000",
+                "size": len(invalid_header),
+                "sha256": hashlib.sha256(invalid_header).hexdigest(),
+            }
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(ManifestError, "BYDSEED1"):
                 FirmwareBundles(copy).verify_all()
@@ -128,6 +133,23 @@ class BundleTests(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(ManifestError, "0x350000"):
                 FirmwareBundles(copy)
+
+    def test_seedless_manifest_verifies_twelve_images_without_bydseed(self):
+        scratch = RESOURCE_ROOT / ".build"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            copy = Path(directory) / "bundles"
+            shutil.copytree(BUNDLE_DIR, copy)
+            (copy / "bydseed.bin").unlink(missing_ok=True)
+            manifest_path = copy / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.pop("seed", None)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            bundles = FirmwareBundles(copy)
+            self.assertIsNone(bundles.seed)
+            self.assertEqual(bundles.verify_all(), 12)
+            wizard = Wizard(bundles)
+            self.assertFalse(wizard.info()["hasSeedBundle"])
 
 
 class SerialTests(unittest.TestCase):
@@ -151,35 +173,35 @@ class SerialTests(unittest.TestCase):
                 self.opened = True
 
         with patch("hardware.serial.Serial", Connection):
-            connection = open_serial(PORT)
+            connection = open_serial("COM8")
         self.assertTrue(connection.opened)
-        self.assertEqual(connection.port, PORT)
+        self.assertEqual(connection.port, "COM8")
         self.assertEqual((connection.config["baudrate"], connection.config["bytesize"],
                           connection.config["parity"], connection.config["stopbits"]), (115200, 8, "N", 1))
 
     def test_hello_tracks_usb_reenumeration_with_background_noise(self):
-        ports = iter([[], [device(RESET_PORT)]])
+        ports = iter([[], [device("COM17")]])
         board = {"chip": "esp32c3", "has4g": False, "hasSeed": True, "staConnected": True,
                  "staSsid": SSID, "apIp": "192.168.4.1", **network()}
         reply = b"boot message\r\nQCBY_RESP {bad}\n" + packet("QCBY_RESP", cmd="hello", **board)
         usb = self.setup_usb(lambda command: reply, lambda: next(ports))
-        result = usb.hello(PortAnchor(PORT, [device()]), 15)
+        result = usb.hello(PortAnchor("COM8", [device()]), 15)
         self.assertEqual(self.writes, [b"QCBY_HELLO\n"])
-        self.assertEqual(result, {"ok": True, "port": RESET_PORT, **board})
+        self.assertEqual(result, {"ok": True, "port": "COM17", **board})
 
     def test_hello_does_not_guess_between_multiple_devices(self):
-        anchor = PortAnchor(PORT, [device(serial_number=None, location=None)])
-        self.assertIsNone(anchor.resolve([device(OTHER_PORT), device(THIRD_PORT)]))
-        self.assertEqual(anchor.resolve([device(OTHER_PORT)]), OTHER_PORT)
-        self.assertIsNone(PortAnchor(PORT, [device()]).resolve([device(serial_number="different", location="2-4")]))
+        anchor = PortAnchor("COM8", [device(serial_number=None, location=None)])
+        self.assertIsNone(anchor.resolve([device("COM9"), device("COM10")]))
+        self.assertEqual(anchor.resolve([device("COM9")]), "COM9")
+        self.assertIsNone(PortAnchor("COM8", [device()]).resolve([device(serial_number="different", location="2-4")]))
 
     def test_older_firmware_can_omit_hotspot_password(self):
         hello = packet("QCBY_RESP", cmd="hello", chip="esp32c3", apSsid=AP_SSID)
         ready = packet("QCBY_RESP", cmd="wifi_set", ok=True)
         ready += packet("QCBY_EVENT", event="lan_ready", ssid=SSID, ip="192.168.50.11", url=ADDRESS)
         usb = self.setup_usb(lambda command: hello if command == b"QCBY_HELLO\n" else ready)
-        board = usb.hello(PortAnchor(PORT, [device()]), 15)
-        result = usb.set_wifi(PORT, SSID, encode_wifi(SSID, PASSWORD), Mock())
+        board = usb.hello(PortAnchor("COM8", [device()]), 15)
+        result = usb.set_wifi("COM8", SSID, encode_wifi(SSID, PASSWORD), Mock())
         self.assertEqual((board["apSsid"], board["apPassword"]), (AP_SSID, ""))
         self.assertEqual((result["apSsid"], result["apPassword"]), ("", ""))
 
@@ -189,7 +211,7 @@ class SerialTests(unittest.TestCase):
             {"ssid": SSID, "rssi": -34, "auth": True}, {"ssid": "five", "rssi": -12, "channel": 40},
             {"ssid": "", "rssi": -15}, {"ssid": "bad", "rssi": "wrong"},
         ])
-        result = self.setup_usb(lambda command: reply).scan(PORT)
+        result = self.setup_usb(lambda command: reply).scan("COM8")
         self.assertEqual(self.writes, [b"QCBY_WIFI_SCAN\n"])
         self.assertEqual(result["aps"], [{"ssid": SSID, "rssi": -34, "auth": True},
                                         {"ssid": "开放网络", "rssi": -64, "auth": False}])
@@ -208,7 +230,7 @@ class SerialTests(unittest.TestCase):
         reply = packet("QCBY_EVENT", event="lan_ready", ssid=SSID, **network())
         reply += packet("QCBY_RESP", cmd="wifi_set", ok=True)
         confirm = Mock()
-        result = self.setup_usb(lambda command: reply).set_wifi(PORT, SSID, encode_wifi(SSID, PASSWORD), confirm)
+        result = self.setup_usb(lambda command: reply).set_wifi("COM8", SSID, encode_wifi(SSID, PASSWORD), confirm)
         self.assertEqual(result, {"ok": True, "ssid": SSID, **network()})
         confirm.assert_called_once()
 
@@ -223,7 +245,7 @@ class SerialTests(unittest.TestCase):
             return packet("QCBY_RESP", cmd="net_info", staConnected=True,
                           staSsid="stale network" if len(ticks) == 1 else SSID, **network())
 
-        result = self.setup_usb(reply).set_wifi(PORT, SSID, encode_wifi(SSID, PASSWORD), Mock())
+        result = self.setup_usb(reply).set_wifi("COM8", SSID, encode_wifi(SSID, PASSWORD), Mock())
         self.assertEqual((result["lanCode"], result["apSsid"], result["apPassword"]),
                          (LAN_CODE, AP_SSID, AP_PASSWORD))
         self.assertEqual(len(ticks), 2)
@@ -234,7 +256,7 @@ class SerialTests(unittest.TestCase):
         reply = packet("QCBY_RESP", cmd="wifi_set", ok=True)
         reply += packet("QCBY_EVENT", event="wifi_fail", reason=f"{PASSWORD} {LAN_CODE}")
         with self.assertRaisesRegex(OperationError, "失败") as failure:
-            self.setup_usb(lambda command: reply).set_wifi(PORT, SSID, encode_wifi(SSID, PASSWORD), Mock())
+            self.setup_usb(lambda command: reply).set_wifi("COM8", SSID, encode_wifi(SSID, PASSWORD), Mock())
         self.assertNotIn(PASSWORD, str(failure.exception))
         self.assertNotIn(LAN_CODE, str(failure.exception))
 
@@ -242,7 +264,7 @@ class SerialTests(unittest.TestCase):
         def reply(command):
             return packet("QCBY_RESP", cmd="wifi_set", ok=True) if command.startswith(b"QCBY_WIFI_SET ") else b""
         with self.assertRaisesRegex(OperationError, "超时"):
-            self.setup_usb(reply).set_wifi(PORT, SSID, encode_wifi(SSID, ""), Mock())
+            self.setup_usb(reply).set_wifi("COM8", SSID, encode_wifi(SSID, ""), Mock())
         self.assertAlmostEqual(self.clock() - 100, 25.0, delta=0.16)
 
 
@@ -311,9 +333,9 @@ class HttpTests(unittest.TestCase):
 
     def fake_reset(self, chip, mode):
         if self.write_flash.called:
-            self.ports[:] = [device(RESET_PORT)]
+            self.ports[:] = [device("COM17")]
             if self.disconnect_at_reset:
-                raise OSError(f"{PORT} disappeared after hard reset")
+                raise OSError("COM8 disappeared after hard reset")
 
     def fake_flash(self, chip, writes, **settings):
         for address, payload in writes:
@@ -347,31 +369,30 @@ class HttpTests(unittest.TestCase):
             self.assertEqual({item["id"] for item in info["bundles"]}, {"c3-4g-ble", "c3-bleonly", "s3-bleonly"})
             status, ports = self.request("/api/ports")
             self.assertEqual((status, ports["ports"][0]["likelyEsp"]), (200, True))
-            status, detected = self.request("/api/detect", {"port": PORT})
+            status, detected = self.request("/api/detect", {"port": "COM8"})
             self.assertEqual((status, detected["chip"], detected["mac"], detected["recommendedBundle"]),
                              (200, "esp32c3", "00:11:22:33:44:55", "c3-bleonly"))
-            self.assertEqual(self.request("/api/flash", {"port": PORT, "bundleId": "c3-bleonly",
+            self.assertEqual(self.request("/api/flash", {"port": "COM8", "bundleId": "c3-bleonly",
                                                         "eraseNvs": True})[0], 202)
             progress = self.job(lambda job: job["phase"] == "writing" and job["percent"] > 15)
             self.assertLess(progress["percent"], 100)
             self.assertEqual(self.request("/api/shutdown", {})[0], 409)
-            self.assertEqual(self.request("/api/usb/hello", {"port": PORT})[0], 409)
+            self.assertEqual(self.request("/api/usb/hello", {"port": "COM8"})[0], 409)
             self.release_flash.set()
             self.assertEqual(self.job(lambda job: job["done"])["percent"], 100)
             self.erase_region.assert_called_once_with(self.chip, 0x9000, 0x5000)
             self.reset_chip.assert_called_with(self.chip, "hard-reset")
             chip, images = self.write_flash.call_args.args
             self.assertIs(chip, self.chip)
-            self.assertEqual([item[0] for item in images], [0x0, 0x8000, 0xE000, 0x10000, 0x350000])
-            self.assertTrue(images[-1][1].startswith(b"BYDSEED1"))
+            self.assertEqual([item[0] for item in images], [0x0, 0x8000, 0xE000, 0x10000])
             self.assertEqual(self.write_flash.call_args.kwargs, {"flash_mode": "dio", "flash_freq": "80m", "flash_size": "4MB"})
-            status, hello = self.request("/api/usb/hello", {"port": PORT, "waitSeconds": 15})
-            self.assertEqual((status, hello["port"], hello["hasSeed"], hello["lanUser"]), (200, RESET_PORT, True, "admin"))
+            status, hello = self.request("/api/usb/hello", {"port": "COM8", "waitSeconds": 15})
+            self.assertEqual((status, hello["port"], hello["hasSeed"], hello["lanUser"]), (200, "COM17", True, "admin"))
             self.assertEqual((hello["staConnected"], hello["apSsid"], hello["apPassword"]),
                              (False, AP_SSID, AP_PASSWORD))
-            status, scan = self.request("/api/usb/wifi-scan", {"port": RESET_PORT})
+            status, scan = self.request("/api/usb/wifi-scan", {"port": "COM17"})
             self.assertEqual((status, scan["aps"][0]["ssid"]), (200, SSID))
-            status, ready = self.request("/api/usb/wifi-set", {"port": RESET_PORT, "ssid": SSID, "password": PASSWORD})
+            status, ready = self.request("/api/usb/wifi-set", {"port": "COM17", "ssid": SSID, "password": PASSWORD})
             self.assertEqual((status, ready), (200, {"ok": True, "ssid": SSID, **network(), "autoOpened": True, "lanUser": "admin"}))
             self.assertEqual(self.serial_writes[-1], encode_wifi(SSID, PASSWORD) + b"\n")
             self.opens.assert_called_once_with(ADDRESS)
@@ -385,7 +406,7 @@ class HttpTests(unittest.TestCase):
             self.assertNotIn(secret, logs)
 
     def test_chip_mismatch_blocks_stub_erase_and_write(self):
-        self.assertEqual(self.request("/api/flash", {"port": PORT, "bundleId": "s3-bleonly", "eraseNvs": True})[0], 202)
+        self.assertEqual(self.request("/api/flash", {"port": "COM8", "bundleId": "s3-bleonly", "eraseNvs": True})[0], 202)
         job = self.job(lambda job: job["done"])
         self.assertEqual(job["phase"], "failed")
         self.assertIn("芯片不匹配", job["error"])
@@ -397,7 +418,7 @@ class HttpTests(unittest.TestCase):
     def test_skip_seed_and_preserve_nvs_on_s3(self):
         self.chip.CHIP_NAME = "ESP32-S3"
         self.release_flash.set()
-        self.assertEqual(self.request("/api/flash", {"port": PORT, "bundleId": "s3-bleonly", "includeSeed": False})[0], 202)
+        self.assertEqual(self.request("/api/flash", {"port": "COM8", "bundleId": "s3-bleonly", "includeSeed": False})[0], 202)
         self.assertIsNone(self.job(lambda job: job["done"])["error"])
         self.assertEqual([item[0] for item in self.write_flash.call_args.args[1]], [0, 0x8000, 0xE000, 0x10000])
         self.erase_region.assert_not_called()
@@ -408,7 +429,7 @@ class HttpTests(unittest.TestCase):
                    "http://192.168.1.1:80/", "http://192.168.1.1/x", "http://192.168.1.1/?x",
                    "http://192.168.1.1/#x", "http://192.168.001.1/", "http://192.168.1.1@8.8.8.8/",
                    " http://192.168.1.1/", "http://192.168.1.1/\n", "http://192.168.1.1"]
-        wifi = {"port": PORT, "ssid": SSID, "password": PASSWORD, "autoOpen": True}
+        wifi = {"port": "COM8", "ssid": SSID, "password": PASSWORD, "autoOpen": True}
         for url in invalid:
             with self.subTest(url=url):
                 self.assertEqual(self.request("/api/open-url", {"url": url})[0], 400)
@@ -431,7 +452,7 @@ class HttpTests(unittest.TestCase):
         self.wifi_fail = True
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            status, result = self.request("/api/usb/wifi-set", {"port": PORT, "ssid": SSID, "password": PASSWORD})
+            status, result = self.request("/api/usb/wifi-set", {"port": "COM8", "ssid": SSID, "password": PASSWORD})
             job = self.job(lambda job: job["done"])
         self.assertEqual(status, 502)
         self.assertEqual(job["phase"], "failed")

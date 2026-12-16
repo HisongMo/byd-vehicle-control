@@ -53,7 +53,8 @@ static esp_err_t legacy_success(httpd_req_t *req, const uint8_t *digest)
     byd_legacy_config_status_t config;
     byd_legacy_get_config(&config);
     cJSON_AddBoolToObject(root, "hasSeed", config.has_seed);
-    cJSON_AddNumberToObject(root, "seedSize", config.has_seed ? BYD_SEED_SIZE : 0);
+    cJSON_AddNumberToObject(root, "seedSize", 0);
+    cJSON_AddStringToObject(root, "seedMode", "builtin");
     cJSON_AddBoolToObject(root, "ready", config.ready);
     cJSON_AddBoolToObject(root, "preconnect", config.preconnect);
     if (digest) {
@@ -74,12 +75,13 @@ esp_err_t local_legacy_response(httpd_req_t *req, esp_err_t err, const uint8_t *
         message = "设备正在控车或维护，请稍后再试";
     } else if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE) {
         status = "400 Bad Request";
-        message = "请求参数错误，或种子表格式或长度不正确";
+        message = "请求参数格式或长度不正确";
     } else if (err == ESP_ERR_TIMEOUT) {
         status = "408 Request Timeout";
         message = "操作超时，请核对当前状态";
     } else if (err == ESP_ERR_NOT_FOUND) {
-        message = "设备没有可用的种子表分区";
+        status = "404 Not Found";
+        message = "老钥匙配置项不存在";
     }
     return local_http_error(req, status, message, true);
 }
@@ -88,11 +90,6 @@ const esp_partition_t *local_ota_target(const esp_partition_t *running)
 {
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
     return running && target != running ? target : NULL;
-}
-
-static int legacy_seed_receive(void *ctx, uint8_t *out, size_t size)
-{
-    return httpd_req_recv(ctx, (char *)out, size);
 }
 
 static bool octet_stream(httpd_req_t *req)
@@ -109,15 +106,7 @@ static bool octet_stream(httpd_req_t *req)
 esp_err_t local_ota_seed(httpd_req_t *req)
 {
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
-    if (req->content_len != BYD_SEED_SIZE) return local_legacy_response(req, ESP_ERR_INVALID_SIZE, NULL);
-    if (!octet_stream(req)) {
-        return local_http_error(req, "415 Unsupported Media Type", "请选择 bydseed.bin 二进制文件", true);
-    }
-    uint8_t digest[32];
-    esp_err_t err = byd_legacy_upload(legacy_seed_receive, req, req->content_len, digest);
-    if (err == ESP_OK) event_log_add_critical("ble", 'I', "老钥匙种子表已更新");
-    else event_log_add_critical("ble", 'W', "老钥匙种子表上传失败 (%s)", esp_err_to_name(err));
-    return local_legacy_response(req, err, digest);
+    return local_http_error(req, "410 Gone", "当前固件已内置老钥匙密钥派生算法，无需上传 bydseed.bin", true);
 }
 
 static void ota_json(httpd_req_t *req, const char *status, const char *body)

@@ -1,10 +1,36 @@
 param(
     [string]$AndroidSdk = $env:ANDROID_HOME,
     [string]$JavaHome = $env:JAVA_HOME,
-    [string]$KotlinLib
+    [string]$KotlinLib,
+    [string]$FirmwareBundles
 )
 
 $ErrorActionPreference = 'Stop'
+$bundleFiles = @()
+if ($PSBoundParameters.ContainsKey('FirmwareBundles')) {
+    if (-not $FirmwareBundles -or -not (Test-Path -LiteralPath $FirmwareBundles -PathType Container)) {
+        throw "Missing FirmwareBundles directory: $FirmwareBundles"
+    }
+    $bundleFiles = @('manifest.json')
+    $bundleManifest = Get-Content -LiteralPath (Join-Path $FirmwareBundles 'manifest.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+    foreach ($profile in $bundleManifest.profiles) {
+        foreach ($entry in $profile.files) {
+            $relative = $entry.path
+            if ($relative -isnot [string] -or $relative -cnotmatch '\A(c3-4g-ble|c3-bleonly|s3-bleonly)/(bootloader|partition-table|ota_data_initial|app)\.bin\z' -or
+                $Matches[1] -cne $profile.id -or $relative -in $bundleFiles) {
+                throw "Invalid firmware path: $relative"
+            }
+            $file = Get-Item -LiteralPath (Join-Path $FirmwareBundles $relative)
+            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                ($file.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $file.Length -ne $entry.size -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $entry.sha256) {
+                throw "Invalid firmware file: $relative"
+            }
+            $bundleFiles += $relative
+        }
+    }
+    if ($bundleFiles.Count -ne 13) { throw 'Expected three standard four-image profiles.' }
+}
 if (-not $AndroidSdk) { $AndroidSdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 if (-not $JavaHome) { throw 'Set JAVA_HOME to a JDK 17 or newer, or pass -JavaHome.' }
 
@@ -52,7 +78,7 @@ try {
     Invoke-AndroidTool $aapt @('compile', '--dir', (Join-Path $source 'res'), '-o', $resources)
     Invoke-AndroidTool $aapt @('link', '-o', $unsigned, '-I', $android, '--manifest', $manifest,
         '--java', $generated, '--min-sdk-version', '26', '--target-sdk-version', '36',
-        '--version-code', '22', '--version-name', '2.0.0',
+        '--version-code', '24', '--version-name', '2.2.0',
         '-R', $resources, '--auto-add-overlay')
 
     $sources = Get-ChildItem -LiteralPath @((Join-Path $source 'java'), $generated) -Filter '*.java' -File -Recurse |
@@ -80,7 +106,13 @@ try {
     if (Test-Path -LiteralPath $assetsRoot -PathType Container) {
         $assetStage = Join-Path $work 'assetstage'
         New-Item -ItemType Directory -Path (Join-Path $assetStage 'assets') -Force | Out-Null
-        Copy-Item -Path (Join-Path $assetsRoot '*') -Destination (Join-Path $assetStage 'assets') -Recurse -Force
+        Get-ChildItem -LiteralPath $assetsRoot | Where-Object { $_.Name -ne 'firmware-bundles' } |
+            Copy-Item -Destination (Join-Path $assetStage 'assets') -Recurse -Exclude 'bydseed.bin' -Force
+        foreach ($relative in $bundleFiles) {
+            $dest = Join-Path $assetStage "assets/firmware-bundles/$relative"
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $FirmwareBundles $relative) -Destination $dest
+        }
         Invoke-AndroidTool $jarExe @('uf', $unsigned, '-C', $assetStage, 'assets')
     }
     $jniRoot = Join-Path $source 'jniLibs'

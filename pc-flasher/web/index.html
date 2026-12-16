@@ -52,7 +52,7 @@
           <p>选择与你的开发板配置一致的方案。刷写过程中请保持 USB 连接。</p>
           <fieldset id="firmware" class="firmware"><legend class="sr-only">固件方案</legend></fieldset>
           <div class="options">
-            <label class="check"><input id="seed" type="checkbox" checked> 同时写入通用 bydseed.bin（推荐）</label>
+            <label class="check" id="seed-option"><input id="seed" type="checkbox" checked> 同时写入通用 bydseed.bin（仅旧版固件需要）</label>
             <label class="check"><input id="erase" type="checkbox"> 清空旧配置（包括已保存的 Wi-Fi 等板载设置）</label>
           </div>
           <div id="flash-state" class="task" hidden>
@@ -170,9 +170,10 @@
             <fieldset id="dk-key-fields" class="key-fields" aria-label="新钥匙资料" hidden disabled>
               <label for="dk-address-type">车机地址类型</label>
               <select id="dk-address-type">
-                <option value="0">公开 (Public)</option>
-                <option value="1">随机 (Random)</option>
+                <option value="0">公开（Public · 推荐默认）</option>
+                <option value="1">随机（Random · 仅连不上时切）</option>
               </select>
+              <p class="micro">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
               <label for="dk-key-slot">密钥槽位 (Key Slot)</label>
               <input id="dk-key-slot" type="text" inputmode="numeric" pattern="[0-9]{1,3}" placeholder="0–255" required>
               <p id="dk-slot-warning" class="micro" role="status" hidden>云端未返回密钥槽位，请手动填写 0–255。</p>

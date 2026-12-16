@@ -1,8 +1,4 @@
-# QCBY ESP32 刷机与配网助手 v1.1.0
-
-可从 [GitHub Releases](https://github.com/Ling-G/byd-vehicle-control/releases) 直接下载 `QCBY-ESP32-Flasher.exe` 和 `vehicle-control.apk`。请使用同一版本的 SHA256SUMS.txt 校验文件。
-
-公开版 4G 固件的 CONFIG_QCBY_GATEWAY_URL 默认为 https://gateway.example.com/byd（占位地址）。使用 4G 兜底前，请在 ESP-IDF menuconfig 的 QCBY board application 中设置自建网关的 HTTPS 地址（末尾不加斜杠），重新编译并刷入固件。纯蓝牙版无需配置网关。
+# QCBY ESP32 刷机与配网助手 v2.2.0
 
 在 Windows 10/11 x64 上双击 `dist/QCBY-ESP32-Flasher.exe`，默认浏览器会打开本机向导。只需复制这一个 EXE，无需安装 Python、ESP-IDF 或额外手机助手。使用时保持助手窗口打开。
 
@@ -28,7 +24,7 @@
 | ESP32-C3 裸板 | `c3-bleonly` | 纯 BLE |
 | ESP32-S3 裸板 | `s3-bleonly` | 纯 BLE |
 
-芯片不匹配会阻止擦除和写入。两种 C3 方案需按是否装有 ML307A 选择。默认保留 NVS，只有确需重置配置时才勾选「清空旧配置」。建议保持勾选共享的 `bydseed.bin`，写入地址为 `0x350000`。点击「一键刷入固件」，保持连接直至重启。
+芯片不匹配会阻止擦除和写入。两种 C3 方案需按是否装有 ML307A 选择。默认保留 NVS，只有确需重置配置时才勾选「清空旧配置」。使用内置老钥匙算法的无种子表固件包时无需刷写 `bydseed.bin`（若兼容旧版带种子表固件包，则会显示 `0x350000` 刷写选项）。点击「一键刷入固件」，保持连接直至重启。
 
 ### 3. 通过 USB 配置 Wi-Fi
 
@@ -43,8 +39,8 @@
 ### 5. 在电脑上生成 BYD Watch 二维码并写入
 
 1. 在向导中生成二维码，用 Android 或 iOS 上的比亚迪官方 App 扫描电脑屏幕并确认授权。助手通过 Unicorn 运行 ARM64 Watch 协议代码。
-2. 核对回填的车机 MAC、车主手机号和 28 位十六进制蓝牙密码。若有多个号码，选择对应车主号码，未返回号码时手动补填。若只返回新钥匙（DK）且缺少老钥匙密码，当前固件无法完成老钥匙直连。确认开发板地址与局域网口令。
-3. 点击「一键写入开发板并验证」。助手先检查种子表，缺失时自动补传 `bydseed.bin`，再写入老钥匙，回读 `legacy.ready` 并核对车机 MAC。成功表示板端配置就绪，实际控车仍需现场确认。
+2. 核对自动识别出的钥匙类型与字段：老钥匙（Legacy）会回填车机 MAC、车主手机号和 28 位十六进制蓝牙密码（多个号码时选择对应车主号码）；新钥匙（DK）会回填车机 MAC、密钥槽位和 DK 密钥，并提供「仅测鉴权（不控车）」安全自检。确认开发板地址与局域网口令。
+3. 点击「一键写入开发板并验证」。对于已内置老钥匙密钥派生算法的固件，助手直接跳过 `bydseed.bin` 上传并写入老钥匙，回读 `legacy.ready` 并核对车机 MAC（旧版固件包仍兼容按需补传）。成功表示板端配置就绪，实际控车仍需现场确认。
 
 完成后点「退出助手」。请勿分享二维码、凭据截图或原始串口记录。
 
@@ -57,7 +53,7 @@
 .\dist\QCBY-ESP32-Flasher.exe --no-browser
 ```
 
-`--self-check` 离线检查运行依赖、网页、Watch QR 和清单内 13 个二进制文件。`--no-browser` 启动本地服务并打印向导地址，启动时不打开浏览器。
+`--self-check` 离线检查运行依赖、网页、Watch QR 和清单内 12 个无种子表固件镜像。`--no-browser` 启动本地服务并打印向导地址，启动时不打开浏览器。
 
 源码打包建议使用 Python 3.13 x64。脚本创建或复用 `.venv`，安装 `requirements.txt` 中的依赖和 PyInstaller，打包 `web/`、`watch-assets/`、`firmware-bundles/` 等资源。更新镜像时须同步 `firmware-bundles/manifest.json` 中的大小与 SHA-256。
 

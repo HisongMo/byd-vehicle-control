@@ -30,6 +30,9 @@ public final class SettingsStore {
     private static final String LEGACY_KEY_ALIAS = "byd-legacy-key-cache";
     private static final String LEGACY_KEY = "legacy_key_ciphertext";
     private static final String LEGACY_KEY_IV = "legacy_key_iv";
+    private static final String DK_KEY_ALIAS = "byd-dk-key-cache";
+    private static final String DK_KEY = "dk_key_ciphertext";
+    private static final String DK_KEY_IV = "dk_key_iv";
 
     public record LegacyLan(String ip, String code) {
         @Override public String toString() { return "LegacyLan"; }
@@ -45,6 +48,16 @@ public final class SettingsStore {
         @Override public String toString() { return "LegacyKeyCache"; }
     }
 
+    public record DkKeyCache(String mac, int addrType, int keySlot, String dkHex, int protocol, long expireTime) {
+        private static final DkKeyCache EMPTY = new DkKeyCache("", 0, -1, "", 1, 0L);
+
+        public boolean isPresent() {
+            return !mac.isEmpty() || !dkHex.isEmpty();
+        }
+
+        @Override public String toString() { return "DkKeyCache"; }
+    }
+
     private SettingsStore() {}
 
     private static SharedPreferences preferences(Context context) {
@@ -53,7 +66,7 @@ public final class SettingsStore {
 
     public static LegacyLan readLegacyLan(Context context) throws IOException {
         SharedPreferences prefs = preferences(context);
-        String ip = prefs.getString(LEGACY_LAN_IP, "");
+        String ip = prefs.getString(LEGACY_LAN_IP, "192.168.1.135");
         String ciphertext = prefs.getString(LEGACY_LAN_CODE, null);
         if (ciphertext == null) return new LegacyLan(ip, "");
         try {
@@ -134,10 +147,63 @@ public final class SettingsStore {
         }
     }
 
+    public static synchronized DkKeyCache readDkKey(Context context) {
+        try {
+            SharedPreferences prefs = preferences(context);
+            String ciphertext = prefs.getString(DK_KEY, null);
+            if (ciphertext == null) return DkKeyCache.EMPTY;
+
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            byte[] iv = Base64.decode(prefs.getString(DK_KEY_IV, ""), Base64.NO_WRAP);
+            cipher.init(Cipher.DECRYPT_MODE, secretKey(DK_KEY_ALIAS, false), new GCMParameterSpec(128, iv));
+            byte[] plaintext = cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP));
+            try {
+                JSONObject obj = new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
+                return new DkKeyCache(
+                        obj.optString("mac", ""),
+                        obj.optInt("addrType", 0),
+                        obj.optInt("keySlot", -1),
+                        obj.optString("dkHex", ""),
+                        obj.optInt("protocol", 1),
+                        obj.optLong("expireTime", 0L));
+            } finally {
+                Arrays.fill(plaintext, (byte) 0);
+            }
+        } catch (GeneralSecurityException | IOException | JSONException | RuntimeException ignored) {
+            return DkKeyCache.EMPTY;
+        }
+    }
+
+    public static synchronized boolean saveDkKey(Context context, String mac, int addrType, int keySlot,
+                                                 String dkHex, int protocol, long expireTime) {
+        try {
+            SharedPreferences prefs = preferences(context);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey(DK_KEY_ALIAS, true));
+            byte[] plaintext = new JSONObject()
+                    .put("mac", Objects.requireNonNull(mac))
+                    .put("addrType", addrType)
+                    .put("keySlot", keySlot)
+                    .put("dkHex", Objects.requireNonNull(dkHex))
+                    .put("protocol", protocol)
+                    .put("expireTime", expireTime)
+                    .toString().getBytes(StandardCharsets.UTF_8);
+            try {
+                String ciphertext = Base64.encodeToString(cipher.doFinal(plaintext), Base64.NO_WRAP);
+                String iv = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP);
+                return prefs.edit().putString(DK_KEY, ciphertext).putString(DK_KEY_IV, iv).commit();
+            } finally {
+                Arrays.fill(plaintext, (byte) 0);
+            }
+        } catch (GeneralSecurityException | IOException | JSONException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
     public static synchronized void clearLegacyKey(Context context) {
         SharedPreferences prefs = preferences(context);
-        if (!prefs.edit().remove(LEGACY_KEY).remove(LEGACY_KEY_IV).commit()) {
-            throw new IllegalStateException("Unable to clear the legacy key cache");
+        if (!prefs.edit().remove(LEGACY_KEY).remove(LEGACY_KEY_IV).remove(DK_KEY).remove(DK_KEY_IV).commit()) {
+            throw new IllegalStateException("Unable to clear the key cache");
         }
     }
 

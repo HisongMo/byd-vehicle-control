@@ -22,7 +22,7 @@ else:
     DEPENDENCY_ERROR = None
 
 
-VERSION = "1.1.0"
+VERSION = "2.2.0"
 LAN_USER = "admin"
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -82,6 +82,7 @@ class Wizard:
             "version": VERSION,
             "csrfToken": self.token,
             "lanUser": LAN_USER,
+            "hasSeedBundle": self.bundles.seed is not None,
             "bundles": list(self.bundles.profiles.values()),
         }
 
@@ -144,7 +145,7 @@ class Wizard:
         if not isinstance(profile_id, str) or profile_id not in self.bundles.profiles:
             raise OperationError("请选择有效的固件方案。")
         profile = self.bundles.profiles[profile_id]
-        include_seed = self.flag(body, "includeSeed", True)
+        include_seed = self.flag(body, "includeSeed", self.bundles.seed is not None)
         erase_nvs = self.flag(body, "eraseNvs", False)
         self.reserve()
         try:
@@ -161,7 +162,7 @@ class Wizard:
         result, error = None, None
         try:
             entries = list(profile["files"])
-            if include_seed:
+            if include_seed and self.bundles.seed is not None:
                 entries.append(self.bundles.seed)
             images = sorted((int(entry["offset"], 16), entry["path"].split("/")[-1], self.bundles.verify(entry))
                             for entry in entries)
@@ -285,7 +286,7 @@ class Wizard:
         owner_phone = body.get("ownerPhone", "")
         password_28 = body.get("password28Hex", "")
         ble_only = self.flag(body, "bleOnly", False)
-        seed_path = self.bundles.directory / self.bundles.seed["path"]
+        seed_path = (self.bundles.directory / self.bundles.seed["path"]) if self.bundles.seed is not None else None
         try:
             return push_legacy_key_to_board(
                 ip=ip,
@@ -444,8 +445,13 @@ def self_check():
         summary["web"] = [f"web/{name}" for name, _ in STATIC.values()]
         bundles = FirmwareBundles(RESOURCE_ROOT / "firmware-bundles")
         qr_check = WatchQrSessionManager(RESOURCE_ROOT / "watch-assets").selftest()
+        seed_meta = (
+            {"seedHeader": "BYDSEED1"}
+            if bundles.seed is not None
+            else {"seedMode": "builtin", "seedRequired": False}
+        )
         summary.update(profiles=list(bundles.profiles), firmwareBinaries=bundles.verify_all(),
-                       seedHeader="BYDSEED1", verification=["size", "sha256"],
+                       **seed_meta, verification=["size", "sha256"],
                        watchQr=qr_check["cipherAndChannel"], ok=True)
     except Exception as error:
         summary["error"] = str(error)

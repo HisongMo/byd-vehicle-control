@@ -25,9 +25,10 @@ object Esp32LegacyClientTest {
     fun main(args: Array<String>) {
         testInputs()
         testConfigurationAndAuth()
+        testDkConfigAndAuth()
         testSeedUpload()
         testErrorsAndRedirect()
-        println("PASS: input validation, ESP32 configuration, seed upload, and HTTP error handling")
+        println("PASS: input validation, ESP32 Legacy+DK configuration, seed upload, and HTTP error handling")
     }
 
     private fun testInputs() {
@@ -67,13 +68,50 @@ object Esp32LegacyClientTest {
         check(board.events == listOf("GET /api/status", "POST /api/legacy/config", "GET /api/status"))
 
         board.requiredAuth = "Basic " + Base64.getEncoder().encodeToString("admin:$code".toByteArray())
-        val lan = board.client(Esp32LegacyClient.Target.lan("192.168.50.11", code))
+        val lan = board.client(Esp32LegacyClient.Target.lan("192.168.1.135", code))
         board.expectedMode = LegacyMode.BLE_ONLY.wireValue
         check(lan.write(LegacyKeyConfig.fromInput(mac, phone, password, LegacyMode.BLE_ONLY)).status.ready)
         board.confirmWrite = false
         board.expectedMode = LegacyMode.BLE_FIRST.wireValue
         val unverified = expect<Esp32LegacyClient.BoardError> { lan.write(config) }
         check(unverified.message.orEmpty().contains("已接受写入"))
+
+        board.confirmWrite = true
+        board.seedBuiltin = true
+        board.events.clear()
+        val seedless = lan.write(config)
+        check(seedless is Esp32LegacyClient.WriteResult.Verified)
+        check(seedless.status.ready && seedless.status.hasSeed && seedless.status.seedBuiltin)
+        check(seedless.status.seedSize == 0 && seedless.status.seedMode == "builtin")
+        check(board.events == listOf("GET /api/status", "POST /api/legacy/config", "GET /api/status"))
+    }
+
+    private fun testDkConfigAndAuth() = FakeBoard().use { board ->
+        expect<IllegalArgumentException> { Esp32LegacyClient.DkConfig.fromInput(mac, 0, -1, "00112233445566778899aabbccddeeff") }
+        expect<IllegalArgumentException> { Esp32LegacyClient.DkConfig.fromInput(mac, 0, 256, "00112233445566778899aabbccddeeff") }
+        expect<IllegalArgumentException> { Esp32LegacyClient.DkConfig.fromInput(mac, 0, 1, "abc") }
+        expect<IllegalArgumentException> { Esp32LegacyClient.DkConfig.fromInput(mac, 2, 1, "aabb") }
+        val dkHex = "0123456789abcdef0123456789abcdef"
+        val cfg0 = Esp32LegacyClient.DkConfig.fromInput(mac, 0, 0, dkHex.uppercase(), 1, 1799999999000L)
+        check(cfg0.dkHex == dkHex && cfg0.keySlot == 0 && !cfg0.toString().contains(dkHex))
+
+        val lan = Esp32LegacyClient.Target.lan("192.168.1.3", code)
+        board.requiredAuth = "Basic " + Base64.getEncoder().encodeToString("admin:$code".toByteArray())
+        val client = board.client(lan)
+        val status = client.writeDkConfig(cfg0)
+        check(status.configured && status.ready && status.keySlot == 0 && status.dkLen == 16 && status.keyFamily == "dk")
+        check(board.events == listOf("POST /api/dk/config"))
+
+        val authOk = client.testDkAuth()
+        check(authOk.ok && authOk.stage == "D8_auth" && authOk.status == 1 && authOk.elapsedMs == 612L)
+        board.dkAuthOk = false
+        val authFail = client.testDkAuth()
+        check(!authFail.ok && authFail.stage == "D6_exchange" && authFail.status == 2)
+
+        board.responseCode = 409
+        board.responsePath = "/api/dk/test-auth"
+        val busyErr = expect<Esp32LegacyClient.BoardError> { client.testDkAuth() }
+        check(busyErr.httpStatus == 409)
     }
 
     private fun testSeedUpload() = FakeBoard().use { board ->
@@ -159,11 +197,13 @@ object Esp32LegacyClientTest {
     private class FakeBoard : AutoCloseable {
         val events = CopyOnWriteArrayList<String>()
         @Volatile var hasSeed = false
+        @Volatile var seedBuiltin = false
         @Volatile var requiredAuth: String? = null
         @Volatile var responseCode = 200
         @Volatile var responsePath: String? = null
         @Volatile var expectedMode = "ble_first"
         @Volatile var confirmWrite = true
+        @Volatile var dkAuthOk = true
         @Volatile var statusOverride: String? = null
         private var configured = false
         private var mode = "ble_first"
@@ -195,7 +235,9 @@ object Esp32LegacyClientTest {
                         check(request.requestMethod == "GET")
                         val status = JSONObject().put("legacy", JSONObject()
                             .put("mode", mode).put("ready", hasSeed && configured && confirmWrite)
-                            .put("hasSeed", hasSeed).put("seedSize", if (hasSeed) Esp32LegacyClient.SEED_SIZE else 0)
+                            .put("hasSeed", hasSeed)
+                            .put("seedSize", if (seedBuiltin) 0 else if (hasSeed) Esp32LegacyClient.SEED_SIZE else 0)
+                            .put("seedMode", if (seedBuiltin) "builtin" else "")
                             .put("carMac", if (configured) mac else ""))
                             .put("firmware", JSONObject().put("partition", "ota_0"))
                         respond(request, 200, statusOverride ?: status.toString())
@@ -215,6 +257,36 @@ object Esp32LegacyClientTest {
                         check(body.contentEquals(seedBytes())) { "Unexpected seed payload" }
                         hasSeed = true
                         respond(request, 200, "{}")
+                    }
+                    "/api/dk/config" -> {
+                        val body = checkPost(request, "application/json; charset=utf-8")
+                        val obj = JSONObject(body.toString(Charsets.UTF_8))
+                        check(obj.getBoolean("activate"))
+                        val slot = obj.getInt("keySlot")
+                        val dkStr = obj.getString("dk")
+                        check(slot in 0..255 && dkStr.length in 2..64 && dkStr.length % 2 == 0)
+                        val resp = JSONObject()
+                            .put("configured", true)
+                            .put("ready", confirmWrite)
+                            .put("active", true)
+                            .put("carMac", obj.getString("carMac"))
+                            .put("carAddrType", obj.getInt("carAddrType"))
+                            .put("keySlot", slot)
+                            .put("dkLen", dkStr.length / 2)
+                            .put("protocol", obj.optInt("protocol", 1))
+                            .put("expireTime", if (obj.isNull("expireTime")) JSONObject.NULL else obj.optLong("expireTime"))
+                            .put("keyFamily", "dk")
+                        respond(request, 200, resp.toString())
+                    }
+                    "/api/dk/test-auth" -> {
+                        checkPost(request, "application/json; charset=utf-8")
+                        val resp = JSONObject()
+                            .put("ok", dkAuthOk)
+                            .put("stage", if (dkAuthOk) "D8_auth" else "D6_exchange")
+                            .put("message", if (dkAuthOk) "auth ok" else "slot inactive")
+                            .put("status", if (dkAuthOk) 1 else 2)
+                            .put("elapsedMs", 612)
+                        respond(request, 200, resp.toString())
                     }
                     else -> error("Unexpected request path")
                 }

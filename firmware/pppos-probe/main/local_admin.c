@@ -462,7 +462,8 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddBoolToObject(legacy_json, "authenticated", progress.authenticated);
     cJSON_AddBoolToObject(legacy_json, "preconnHit", progress.preconn_hit);
     cJSON_AddBoolToObject(legacy_json, "hasSeed", legacy.has_seed);
-    cJSON_AddNumberToObject(legacy_json, "seedSize", legacy.has_seed ? BYD_SEED_SIZE : 0);
+    cJSON_AddNumberToObject(legacy_json, "seedSize", 0);
+    cJSON_AddStringToObject(legacy_json, "seedMode", "builtin");
     cJSON_AddStringToObject(legacy_json, "carMac", legacy.car_mac);
     cJSON_AddNumberToObject(legacy_json, "carAddrType", legacy.car_addr_type);
     cJSON_AddBoolToObject(legacy_json, "hasUid", legacy.has_uid);
@@ -932,7 +933,7 @@ static esp_err_t submit_control(httpd_req_t *req)
         if (strcmp(reason, "ota_busy") == 0) return httpd_resp_sendstr(req, "固件升级中，请重启完成后再控车");
         if (strcmp(reason, "maintenance_busy") == 0) return httpd_resp_sendstr(req, "设备正在维护，请稍后再控车");
         if (strcmp(reason, "control_busy") == 0) return httpd_resp_sendstr(req, "正在处理另一条控车指令");
-        if (strcmp(reason, "ble_not_ready") == 0) return httpd_resp_sendstr(req, "老钥匙蓝牙未就绪，请检查种子表和凭据");
+        if (strcmp(reason, "ble_not_ready") == 0) return httpd_resp_sendstr(req, "老钥匙蓝牙未就绪，请检查车机 MAC 和凭据");
 #if !CONFIG_QCBY_ENABLE_4G_MODEM
         return httpd_resp_sendstr(req, VEHICLE_MODEM_DISABLED_MESSAGE);
 #else

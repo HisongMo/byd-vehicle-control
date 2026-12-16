@@ -7,18 +7,10 @@
 #include <string.h>
 
 #include "esp_log.h"
-#include "esp_partition.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "mbedtls/platform_util.h"
-#include "mbedtls/sha256.h"
 #include "nvs.h"
-#include "vehicle_operation.h"
-
-#define SECTOR_SIZE 0x1000
-#define SEED_ERASE_SIZE 0x41000
-#define UPLOAD_LIMIT_US INT64_C(45000000)
 
 typedef struct {
     uint8_t mode;
@@ -40,19 +32,16 @@ typedef struct {
 #define PRECONNECT_KEY "preconn_v1"
 
 static const char *const mode_names[] = {"ble_first", "ble_only", "cloud_only"};
-static const uint8_t seed_magic[] = "BYDSEED1";
-#define MAGIC_LEN (sizeof(seed_magic) - 1)
 
 static SemaphoreHandle_t mutex;
-static const esp_partition_t *partition;
-static bool has_seed, in_use, updating, selftest_ok, gatt_suspect;
+static bool in_use, selftest_ok, gatt_suspect;
 static bool preconnect = true;
 static stored_config_t config;
 static stored_gatt_t gatt_cache;
 
 static bool has_car(const stored_config_t *cfg)
 {
-    static const uint8_t empty[6];
+    static const uint8_t empty[6] = {0};
     return memcmp(cfg->car_mac, empty, sizeof(empty)) != 0;
 }
 
@@ -93,19 +82,12 @@ static esp_err_t clear_gatt_locked(void)
     return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
-static bool seed_valid(void)
-{
-    uint8_t readback[MAGIC_LEN];
-    return partition && esp_partition_read(partition, 0, readback, sizeof(readback)) == ESP_OK &&
-           memcmp(readback, seed_magic, sizeof(readback)) == 0;
-}
-
 void byd_legacy_store_init(void)
 {
     mutex = xSemaphoreCreateMutex();
     configASSERT(mutex);
     selftest_ok = byd_legacy_selftest();
-    if (selftest_ok) ESP_LOGI("byd_legacy", "BYD_LEGACY_SELFTEST_OK");
+    if (selftest_ok) ESP_LOGI("byd_legacy", "BYD_LEGACY_SELFTEST_OK (seedless)");
     else ESP_LOGE("byd_legacy", "BYD_LEGACY_SELFTEST_FAILED");
     nvs_handle_t nvs;
     preconnect = true;
@@ -131,12 +113,6 @@ void byd_legacy_store_init(void)
         if (nvs_get_u8(nvs, PRECONNECT_KEY, &enabled) == ESP_OK && enabled <= 1) preconnect = enabled != 0;
         nvs_close(nvs);
     }
-    partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "bydtab");
-    if (!partition) {
-        partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "smsdata");
-    }
-    if (partition && (partition->size < SEED_ERASE_SIZE || partition->encrypted)) partition = NULL;
-    has_seed = seed_valid();
 }
 
 const char *byd_legacy_mode_name(byd_legacy_mode_t mode)
@@ -148,7 +124,7 @@ void byd_legacy_get_config(byd_legacy_config_status_t *out)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
     *out = (byd_legacy_config_status_t){
-        .mode = config.mode, .has_seed = has_seed, .has_uid = has_uid(&config),
+        .mode = config.mode, .has_seed = selftest_ok, .has_uid = has_uid(&config),
         .has_pwd = config.has_pwd, .car_addr_type = config.car_addr_type, .preconnect = preconnect,
     };
     const uint8_t *mac = config.car_mac;
@@ -156,7 +132,7 @@ void byd_legacy_get_config(byd_legacy_config_status_t *out)
         snprintf(out->car_mac, sizeof(out->car_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
                  mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
     }
-    out->ready = selftest_ok && has_seed && out->car_mac[0] && out->has_uid && out->has_pwd;
+    out->ready = selftest_ok && out->car_mac[0] && out->has_uid && out->has_pwd;
     xSemaphoreGive(mutex);
 }
 
@@ -244,7 +220,7 @@ static bool apply_field(stored_config_t *next, const char *key, const char *valu
 esp_err_t byd_legacy_update_config(char *body)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
-    if (in_use || updating) {
+    if (in_use) {
         xSemaphoreGive(mutex);
         return ESP_ERR_INVALID_STATE;
     }
@@ -293,7 +269,7 @@ esp_err_t byd_legacy_clear(bool seed, bool credentials)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
     esp_err_t err = ESP_OK;
-    if (in_use || updating) {
+    if (in_use) {
         err = ESP_ERR_INVALID_STATE;
     } else {
         if (seed || credentials) byd_legacy_disconnect();
@@ -302,130 +278,31 @@ esp_err_t byd_legacy_clear(bool seed, bool credentials)
             xSemaphoreGive(mutex);
             return err;
         }
-        if (seed) {
-            has_seed = false;
-            err = partition ? esp_partition_erase_range(partition, 0, SECTOR_SIZE) : ESP_ERR_NOT_FOUND;
-        }
         if (credentials) {
             stored_config_t next = config;
             memset(next.uid11, 0, sizeof(next.uid11));
             memset(next.pwd14, 0, sizeof(next.pwd14));
             next.has_pwd = 0;
-            esp_err_t saved = save_config(&next);
-            if (err == ESP_OK) err = saved;
+            err = save_config(&next);
         }
     }
     xSemaphoreGive(mutex);
     return err;
 }
 
-static esp_err_t read_seed_bytes(int (*receive)(void *, uint8_t *, size_t), void *ctx,
-                                 uint8_t *out, size_t size, int64_t deadline)
-{
-    while (size) {
-        if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
-        int bytes = receive(ctx, out, size);
-        if (bytes <= 0 || (size_t)bytes > size) return ESP_ERR_INVALID_SIZE;
-        out += bytes;
-        size -= bytes;
-    }
-    return ESP_OK;
-}
-
-static esp_err_t write_seed(int (*receive)(void *, uint8_t *, size_t), void *ctx,
-                            const uint8_t head[BYD_SEED_HEADER], int64_t deadline, uint8_t sha256[32])
-{
-    uint8_t chunk[1024];
-    mbedtls_sha256_context sha;
-    mbedtls_sha256_init(&sha);
-    esp_err_t err = esp_partition_erase_range(partition, 0, SECTOR_SIZE);
-    if (err == ESP_OK) err = esp_partition_erase_range(partition, SECTOR_SIZE, SEED_ERASE_SIZE - SECTOR_SIZE);
-    if (err == ESP_OK && (mbedtls_sha256_starts(&sha, 0) != 0 ||
-                         mbedtls_sha256_update(&sha, head, BYD_SEED_HEADER) != 0)) err = ESP_FAIL;
-    for (size_t offset = BYD_SEED_HEADER; err == ESP_OK && offset < BYD_SEED_SIZE; offset += sizeof(chunk)) {
-        err = read_seed_bytes(receive, ctx, chunk, sizeof(chunk), deadline);
-        if (err == ESP_OK && mbedtls_sha256_update(&sha, chunk, sizeof(chunk)) != 0) err = ESP_FAIL;
-        if (err == ESP_OK) err = esp_partition_write(partition, offset, chunk, sizeof(chunk));
-    }
-    if (err == ESP_OK && mbedtls_sha256_finish(&sha, sha256) != 0) err = ESP_FAIL;
-    if (err == ESP_OK) {
-        // Program the validity marker last, after the full payload and the rest of the header.
-        err = esp_partition_write(partition, MAGIC_LEN, head + MAGIC_LEN, BYD_SEED_HEADER - MAGIC_LEN);
-        if (err == ESP_OK) err = esp_partition_write(partition, 0, head, MAGIC_LEN);
-        if (err == ESP_OK && (esp_partition_read(partition, 0, chunk, BYD_SEED_HEADER) != ESP_OK ||
-                memcmp(chunk, head, BYD_SEED_HEADER) != 0)) err = ESP_FAIL;
-        if (err != ESP_OK) {
-            esp_err_t erase = esp_partition_erase_range(partition, 0, SECTOR_SIZE);
-            if (erase != ESP_OK) err = erase;
-        }
-    }
-    mbedtls_sha256_free(&sha);
-    mbedtls_platform_zeroize(chunk, sizeof(chunk));
-    return err;
-}
-
-esp_err_t byd_legacy_upload(int (*receive)(void *, uint8_t *, size_t), void *ctx, size_t length,
-                           uint8_t sha256[32])
-{
-    if (length != BYD_SEED_SIZE) return ESP_ERR_INVALID_SIZE;
-    if (!partition) return ESP_ERR_NOT_FOUND;
-    if (vehicle_operation_try_acquire(VEHICLE_OP_LEGACY) != VEHICLE_OP_IDLE) return ESP_ERR_INVALID_STATE;
-
-    const int64_t deadline = esp_timer_get_time() + UPLOAD_LIMIT_US;
-    uint8_t head[BYD_SEED_HEADER];
-    esp_err_t err = read_seed_bytes(receive, ctx, head, sizeof(head), deadline);
-    if (err == ESP_OK && memcmp(head, seed_magic, MAGIC_LEN) != 0) err = ESP_ERR_INVALID_ARG;
-    if (err == ESP_OK) {
-        if (byd_legacy_pause_preconnect()) {
-            xSemaphoreTake(mutex, portMAX_DELAY);
-            updating = true;
-            has_seed = false;
-            xSemaphoreGive(mutex);
-            err = write_seed(receive, ctx, head, deadline, sha256);
-            xSemaphoreTake(mutex, portMAX_DELAY);
-            has_seed = err == ESP_OK;
-            updating = false;
-            xSemaphoreGive(mutex);
-            byd_legacy_end_settings();
-        } else {
-            err = ESP_ERR_INVALID_STATE;
-        }
-    }
-    mbedtls_platform_zeroize(head, sizeof(head));
-    vehicle_operation_release(VEHICLE_OP_LEGACY);
-    return err;
-}
-
-static uint32_t read_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 esp_err_t byd_legacy_open_key(byd_legacy_key_t *key, bool manual_probe)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (!in_use && !updating && selftest_ok && has_seed && has_car(&config) && has_uid(&config) &&
+    if (!in_use && selftest_ok && has_car(&config) && has_uid(&config) &&
             config.has_pwd && (manual_probe || config.mode != BYD_CLOUD_ONLY)) {
-        uint8_t head[BYD_SEED_HEADER];
-        err = esp_partition_read(partition, 0, head, sizeof(head));
-        if (err == ESP_OK && memcmp(head, seed_magic, MAGIC_LEN) != 0) {
-            has_seed = false;
-            err = ESP_ERR_INVALID_STATE;
-        }
-        if (err == ESP_OK) {
-            key->car_addr_type = config.car_addr_type;
-            memcpy(key->car_mac, config.car_mac, sizeof(key->car_mac));
-            memcpy(key->uid11, config.uid11, sizeof(key->uid11));
-            memcpy(key->pwd14, config.pwd14, sizeof(key->pwd14));
-            memcpy(key->ka, head + 8, sizeof(key->ka));
-            key->words.w1 = read_le32(head + 0x1c);
-            key->words.w2 = read_le32(head + 0x20);
-            key->words.c3 = read_le32(head + 0x24);
-            for (size_t i = 0; i < 16; ++i) key->words.basis[i] = read_le32(head + 0x28 + i * 4);
-            in_use = true;
-        }
-        mbedtls_platform_zeroize(head, sizeof(head));
+        key->car_addr_type = config.car_addr_type;
+        memcpy(key->car_mac, config.car_mac, sizeof(key->car_mac));
+        memcpy(key->uid11, config.uid11, sizeof(key->uid11));
+        memcpy(key->pwd14, config.pwd14, sizeof(key->pwd14));
+        memcpy(key->ka, byd_legacy_ka, sizeof(key->ka));
+        in_use = true;
+        err = ESP_OK;
     }
     xSemaphoreGive(mutex);
     return err;
@@ -487,11 +364,8 @@ void byd_legacy_mark_gatt_suspect(void)
 
 bool byd_legacy_read_seed(const byd_legacy_key_t *key, uint16_t g2, uint8_t seed[16])
 {
-    uint8_t w0[4];
-    if (esp_partition_read(partition, BYD_SEED_HEADER + (size_t)g2 * sizeof(w0), w0, sizeof(w0)) != ESP_OK) {
-        return false;
-    }
-    byd_legacy_derive_seed(w0, &key->words, g2, seed);
+    (void)key;
+    byd_legacy_derive_seed(g2, seed);
     return true;
 }
 #endif

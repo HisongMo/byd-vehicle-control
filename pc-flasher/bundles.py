@@ -27,10 +27,11 @@ class FirmwareBundles:
             self.profiles = {profile["id"]: profile for profile in profiles}
             if len(profiles) != len(PROFILE_CHIPS) or self.profiles.keys() != PROFILE_CHIPS.keys():
                 raise ManifestError("固件清单必须包含三个指定方案。")
-            self.seed = manifest["seed"]
-            self._check_entry(self.seed, "bydseed.bin")
-            if int(self.seed["offset"], 16) != 0x350000:
-                raise ManifestError("bydseed.bin 的地址必须为 0x350000。")
+            self.seed = manifest.get("seed")
+            if self.seed is not None:
+                self._check_entry(self.seed, "bydseed.bin")
+                if int(self.seed["offset"], 16) != 0x350000:
+                    raise ManifestError("bydseed.bin 的地址必须为 0x350000。")
             for profile_id, profile in self.profiles.items():
                 self._check_profile(profile_id, profile)
         except (OSError, KeyError, TypeError, AttributeError, ValueError) as error:
@@ -53,7 +54,8 @@ class FirmwareBundles:
             path = f"{profile_id}/{name}"
             self._check_entry(images[path], path)
         end = 0
-        for entry in sorted((*images.values(), self.seed), key=lambda item: int(item["offset"], 16)):
+        ordered = (*images.values(), self.seed) if self.seed is not None else tuple(images.values())
+        for entry in sorted(ordered, key=lambda item: int(item["offset"], 16)):
             offset = int(entry["offset"], 16)
             if offset < end or offset % 4096 or offset + entry["size"] > 4 * 1024 * 1024:
                 raise ManifestError(f"固件分区重叠或超出范围（{profile_id}）。")
@@ -85,7 +87,8 @@ class FirmwareBundles:
 
     def verify_all(self):
         entries = [entry for profile in self.profiles.values() for entry in profile["files"]]
-        entries.append(self.seed)
+        if self.seed is not None:
+            entries.append(self.seed)
         for entry in entries:
             self.verify(entry)
         return len(entries)

@@ -4,8 +4,7 @@
 #include "byd_legacy_crypto.h"
 #include "esp_err.h"
 
-#define BYD_SEED_SIZE 0x40080
-#define BYD_SEED_HEADER 0x80
+#define BYD_SEED_SIZE 0
 
 typedef struct {
     byd_legacy_mode_t mode;
@@ -20,7 +19,6 @@ typedef struct {
     uint8_t uid11[11];
     uint8_t pwd14[14];
     uint8_t ka[20];
-    byd_legacy_seed_words_t words;
 } byd_legacy_key_t;
 
 typedef struct {
@@ -32,7 +30,6 @@ const char *byd_legacy_mode_name(byd_legacy_mode_t mode);
 void byd_legacy_get_config(byd_legacy_config_status_t *out);
 esp_err_t byd_legacy_update_config(char *body);
 esp_err_t byd_legacy_clear(bool seed, bool credentials);
-esp_err_t byd_legacy_upload(int (*receive)(void *, uint8_t *, size_t), void *ctx, size_t length, uint8_t sha256[32]);
 esp_err_t byd_legacy_open_key(byd_legacy_key_t *key, bool manual_probe);
 void byd_legacy_close_key(void);
 // These operations are valid while the executor holds the open key.

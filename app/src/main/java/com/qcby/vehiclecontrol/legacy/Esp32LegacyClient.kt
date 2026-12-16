@@ -60,7 +60,71 @@ internal class Esp32LegacyClient(
         val seedSize: Int,
         val mode: String,
         val carMac: String,
-        val partition: String
+        val partition: String,
+        val seedMode: String = "",
+        val keyFamily: String = "",
+        val dkReady: Boolean = false
+    ) {
+        val seedBuiltin: Boolean
+            get() = seedMode == "builtin" || (hasSeed && seedSize == 0)
+    }
+
+    data class DkConfig(
+        val carMac: String,
+        val carAddrType: Int,
+        val keySlot: Int,
+        val dkHex: String,
+        val protocol: Int = 1,
+        val expireTime: Long? = null
+    ) {
+        init {
+            require(LegacyKeyConfig.normalizeMac(carMac) == carMac) { "车机 MAC 格式无效。" }
+            require(carAddrType == 0 || carAddrType == 1) { "车机地址类型必须为公开(0)或随机(1)。" }
+            require(keySlot in 0..255) { "密钥槽位（Key Slot）必须在 0–255 之间。" }
+            require(dkHex.length in 2..64 && dkHex.length % 2 == 0 && dkHex.matches(Regex("[0-9a-f]+"))) {
+                "DK 密钥必须为 2–64 位偶数长度十六进制字符串。"
+            }
+            require(protocol in 0..255) { "协议版本号无效。" }
+        }
+
+        override fun toString() = "DkConfig(slot=$keySlot, addrType=$carAddrType, dkLen=${dkHex.length / 2})"
+
+        companion object {
+            fun fromInput(
+                macInput: String,
+                addrType: Int,
+                slotInput: Int,
+                dkInput: String,
+                protocol: Int = 1,
+                expireTime: Long? = null
+            ): DkConfig {
+                val normalizedMac = LegacyKeyConfig.normalizeMac(macInput)
+                    ?: throw IllegalArgumentException("请输入有效的 12 位车机 MAC。")
+                val normalizedDk = dkInput.trim().lowercase(java.util.Locale.ROOT)
+                return DkConfig(normalizedMac, addrType, slotInput, normalizedDk, protocol, expireTime?.takeIf { it > 0L })
+            }
+        }
+    }
+
+    data class DkStatus(
+        val configured: Boolean,
+        val ready: Boolean,
+        val active: Boolean,
+        val carMac: String,
+        val carAddrType: Int,
+        val keySlot: Int,
+        val dkLen: Int,
+        val protocol: Int,
+        val expireTime: Long?,
+        val keyFamily: String
+    )
+
+    data class DkAuthResult(
+        val ok: Boolean,
+        val stage: String,
+        val message: String,
+        val status: Int?,
+        val elapsedMs: Long
     )
 
     sealed interface WriteResult {
@@ -78,13 +142,17 @@ internal class Esp32LegacyClient(
         try {
             val root = JSONObject(readStatus(input))
             val legacy = root.getJSONObject("legacy")
+            val dkObj = root.optJSONObject("dk")
             Status(
                 legacy.get("ready") as? Boolean ?: throw JSONException("Invalid readiness"),
                 legacy.get("hasSeed") as? Boolean ?: throw JSONException("Invalid seed status"),
                 legacy.getInt("seedSize"),
                 legacy.getString("mode"),
                 legacy.getString("carMac"),
-                root.getJSONObject("firmware").getString("partition")
+                root.getJSONObject("firmware").getString("partition"),
+                legacy.optString("seedMode", ""),
+                root.optString("keyFamily", ""),
+                dkObj?.optBoolean("ready", false) ?: false
             )
         } catch (_: JSONException) {
             throw BoardError("开发板状态响应格式异常，请确认固件版本。")
@@ -113,6 +181,71 @@ internal class Esp32LegacyClient(
             throw BoardError("开发板已接受写入，复查时老钥匙未就绪或配置不匹配。")
         }
         return verified
+    }
+
+    fun writeDkConfig(config: DkConfig): DkStatus {
+        val payload = JSONObject()
+            .put("carMac", config.carMac)
+            .put("carAddrType", config.carAddrType)
+            .put("keySlot", config.keySlot)
+            .put("dk", config.dkHex)
+            .put("protocol", config.protocol)
+            .put("expireTime", config.expireTime ?: JSONObject.NULL)
+            .put("activate", true)
+        val body = payload.toString().toByteArray(Charsets.UTF_8)
+        val responseText = try {
+            request("/api/dk/config", "application/json; charset=utf-8", body.size, 10_000, body = { it.write(body) }) {
+                readStatus(it)
+            }
+        } finally {
+            body.fill(0)
+        }
+        val parsed = try {
+            val obj = JSONObject(responseText)
+            DkStatus(
+                configured = obj.optBoolean("configured", false),
+                ready = obj.optBoolean("ready", false),
+                active = obj.optBoolean("active", false),
+                carMac = obj.optString("carMac", ""),
+                carAddrType = obj.optInt("carAddrType", config.carAddrType),
+                keySlot = obj.optInt("keySlot", config.keySlot),
+                dkLen = obj.optInt("dkLen", config.dkHex.length / 2),
+                protocol = obj.optInt("protocol", config.protocol),
+                expireTime = if (obj.isNull("expireTime")) null else obj.optLong("expireTime", 0L).takeIf { it > 0L },
+                keyFamily = obj.optString("keyFamily", "dk")
+            )
+        } catch (_: JSONException) {
+            throw BoardError("开发板新钥匙响应格式异常，请确认固件已升级至 v2.1+。")
+        }
+        if (!parsed.configured || !parsed.ready ||
+            (parsed.carMac.isNotEmpty() && LegacyKeyConfig.normalizeMac(parsed.carMac) != config.carMac)
+        ) {
+            throw BoardError("开发板已接受新钥匙写入，但复查未就绪或 MAC 不匹配。")
+        }
+        return parsed
+    }
+
+    fun testDkAuth(): DkAuthResult {
+        val body = "{}".toByteArray(Charsets.UTF_8)
+        val responseText = request(
+            "/api/dk/test-auth",
+            "application/json; charset=utf-8",
+            body.size,
+            35_000,
+            body = { it.write(body) }
+        ) { readStatus(it) }
+        return try {
+            val obj = JSONObject(responseText)
+            DkAuthResult(
+                ok = obj.optBoolean("ok", false),
+                stage = obj.optString("stage", ""),
+                message = obj.optString("message", ""),
+                status = if (obj.has("status") && !obj.isNull("status")) obj.optInt("status") else null,
+                elapsedMs = obj.optLong("elapsedMs", 0L)
+            )
+        } catch (_: JSONException) {
+            throw BoardError("开发板新钥匙鉴权响应格式异常。")
+        }
     }
 
     fun uploadSeed(source: InputStream, cacheDirectory: File, replace: Boolean): SeedResult {

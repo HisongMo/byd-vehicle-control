@@ -15,6 +15,7 @@ BRIDGE_VIDS = {0x1A86, 0x10C4, 0x0403}
 ESPRESSIF_VID = 0x303A
 PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 BOARD_KEYS = ("chip", "has4g", "hasSeed", "staConnected", "ip", "url", "apIp", "lanCode", "staSsid")
+OPTIONAL_SEED_KEYS = ("seedSize", "seedMode")
 HOTSPOT_KEYS = ("apSsid", "apPassword")
 
 
@@ -311,7 +312,8 @@ class UsbSetup:
                                     validate_admin_url(board["url"])
                                 except OperationError:
                                     board["url"] = ""
-                            return {"ok": True, "port": port, **board, **hotspot_details(record)}
+                            seed_meta = {key: record[key] for key in OPTIONAL_SEED_KEYS if key in record}
+                            return {"ok": True, "port": port, **board, **seed_meta, **hotspot_details(record)}
                 except OSError:
                     pass
             self.sleep(min(0.2, max(0, deadline - self.clock())))

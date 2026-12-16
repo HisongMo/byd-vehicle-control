@@ -1,12 +1,15 @@
 import base64
+import hashlib
 import io
 import json
+import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bundles import FirmwareBundles, RESOURCE_ROOT
@@ -173,24 +176,63 @@ class DkHttpTests(unittest.TestCase):
         self.assertNotIn(DK, result["error"])
 
     def test_legacy_default_still_uploads_missing_seed_and_verifies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            seed_bytes = b"BYDSEED1" + bytes(262264)
+            seed_path = Path(directory) / "bydseed.bin"
+            seed_path.write_bytes(seed_bytes)
+            orig_dir, orig_seed = self.bundles.directory, self.bundles.seed
+            self.bundles.directory = Path(directory)
+            self.bundles.seed = {
+                "path": "bydseed.bin",
+                "offset": "0x350000",
+                "size": len(seed_bytes),
+                "sha256": hashlib.sha256(seed_bytes).hexdigest(),
+            }
+            try:
+                self.board.side_effect = [
+                    self.json_response({"legacy": {"hasSeed": False}}),
+                    self.json_response({"ok": True}),
+                    self.json_response({"ok": True}),
+                    self.json_response({"legacy": {"hasSeed": True, "ready": True, "carMac": MAC, "mode": "ble_first"}}),
+                ]
+                status, result = self.request("/api/board/push-key", {
+                    "ip": "192.168.4.1", "carMac": MAC, "ownerPhone": PHONE, "password28Hex": LEGACY_PWD,
+                })
+                self.assertEqual(status, 200)
+                self.assertTrue(result["seedUploaded"] and result["ready"])
+                before, seed, config, after = [call.args[0] for call in self.board.call_args_list]
+                self.assertEqual([(req.method, req.selector) for req in (before, seed, config, after)], [
+                    ("GET", "/api/status"), ("POST", "/api/legacy/seed"),
+                    ("POST", "/api/legacy/config"), ("GET", "/api/status"),
+                ])
+                self.assertEqual(seed.data, seed_bytes)
+                self.assertIn(f"pwd14={LEGACY_PWD}\n".encode(), config.data)
+            finally:
+                self.bundles.directory = orig_dir
+                self.bundles.seed = orig_seed
+
+    def test_legacy_seedless_board_skips_seed_upload_even_without_seed_bundle(self):
+        self.bundles.seed = None
         self.board.side_effect = [
-            self.json_response({"legacy": {"hasSeed": False}}),
+            self.json_response({"legacy": {"hasSeed": True, "seedSize": 0, "seedMode": "builtin"}}),
             self.json_response({"ok": True}),
-            self.json_response({"ok": True}),
-            self.json_response({"legacy": {"hasSeed": True, "ready": True, "carMac": MAC, "mode": "ble_first"}}),
+            self.json_response({"legacy": {
+                "hasSeed": True, "seedSize": 0, "seedMode": "builtin",
+                "ready": True, "carMac": MAC, "mode": "ble_only",
+            }}),
         ]
         status, result = self.request("/api/board/push-key", {
-            "ip": "192.168.4.1", "carMac": MAC, "ownerPhone": PHONE, "password28Hex": LEGACY_PWD,
+            "ip": "192.168.4.1", "carMac": MAC, "ownerPhone": PHONE,
+            "password28Hex": LEGACY_PWD, "bleOnly": True,
         })
         self.assertEqual(status, 200)
-        self.assertTrue(result["seedUploaded"] and result["ready"])
-        before, seed, config, after = [call.args[0] for call in self.board.call_args_list]
-        self.assertEqual([(req.method, req.selector) for req in (before, seed, config, after)], [
-            ("GET", "/api/status"), ("POST", "/api/legacy/seed"),
-            ("POST", "/api/legacy/config"), ("GET", "/api/status"),
+        self.assertTrue(result["ready"] and result["hasSeed"] and not result["seedUploaded"])
+        self.assertEqual(result["seedMode"], "builtin")
+        before, config, after = [call.args[0] for call in self.board.call_args_list]
+        self.assertEqual([(req.method, req.selector) for req in (before, config, after)], [
+            ("GET", "/api/status"), ("POST", "/api/legacy/config"), ("GET", "/api/status"),
         ])
-        self.assertEqual(seed.data, (self.bundles.directory / self.bundles.seed["path"]).read_bytes())
-        self.assertIn(f"pwd14={LEGACY_PWD}\n".encode(), config.data)
+        self.assertIn(b"mode=ble_only\n", config.data)
 
     def test_dk_auth_proxies_empty_body_and_returns_board_result(self):
         failure = {"ok": False, "stage": "connect", "message": "timeout", "status": 0, "elapsedMs": 15000}

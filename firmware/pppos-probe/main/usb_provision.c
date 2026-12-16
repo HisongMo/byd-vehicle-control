@@ -182,6 +182,8 @@ static void respond_network(bool hello)
 #endif
         cJSON_AddStringToObject(json, "partition", running ? running->label : "");
         cJSON_AddBoolToObject(json, "hasSeed", legacy.has_seed);
+        cJSON_AddNumberToObject(json, "seedSize", 0);
+        cJSON_AddStringToObject(json, "seedMode", "builtin");
     }
     local_wifi_status_t wifi;
     local_wifi_status(&wifi);

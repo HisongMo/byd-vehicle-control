@@ -1,9 +1,5 @@
 # ESP32-C3 / ESP32-S3 车控固件
 
-可从 [GitHub Releases](https://github.com/Ling-G/byd-vehicle-control/releases) 直接下载 `QCBY-ESP32-Flasher.exe` 和 `vehicle-control.apk`。请使用同一版本的 SHA256SUMS.txt 校验文件。
-
-公开版 4G 固件的 CONFIG_QCBY_GATEWAY_URL 默认为 https://gateway.example.com/byd（占位地址）。使用 4G 兜底前，请在 ESP-IDF menuconfig 的 QCBY board application 中设置自建网关的 HTTPS 地址（末尾不加斜杠），重新编译并刷入固件。纯蓝牙版无需配置网关。
-
 三种构建都支持 BYD Legacy 老钥匙 BLE 直控、远距预连、USB 配网和 Web OTA。开发板检测到已绑定设备的远距信号后，可提前连接车机并鉴权，靠近触发时复用连接。手机可通过系统蓝牙配对提供靠近与远离信号。
 
 | 方案 | 硬件 | 控车链路 | BOOT |
@@ -29,7 +25,7 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-c3 -D IDF_TARGET=esp32c3 -D 
 idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D SDKCONFIG=sdkconfig.ble-s3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
 ```
 
-首次刷写可直接使用 [Windows 刷机助手](../../pc-flasher/README.md)。选择与硬件匹配的方案并保留共享种子表选项。
+首次刷写可直接使用 [Windows 刷机助手](../../pc-flasher/README.md)。选择与硬件匹配的方案即可，老钥匙密钥派生已内置于固件，无需刷写或上传 `bydseed.bin`。
 
 ## USB 串口配网协议
 
@@ -60,9 +56,9 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D 
 | `otadata` | `0xe000` | 8 KiB | OTA 启动槽选择 |
 | `app0` | `0x10000` | 1.625 MiB | 应用槽 0 |
 | `app1` | `0x1b0000` | 1.625 MiB | 应用槽 1 |
-| `smsdata` | `0x350000` | 640 KiB | 共享种子表 |
+| `smsdata` | `0x350000` | 640 KiB | 保留分区（兼容既有 Web OTA 布局，固件不再读写） |
 | `coredump` | `0x3f0000` | 64 KiB | 崩溃转储 |
 
-通用 `bydseed.bin` 含 256 KiB 表数据和 128 字节文件头，共 262,272 字节。首次刷机可将其写入 `0x350000`，扫码写钥匙时助手也能补传缺失的种子表。
+老钥匙已通过内置模幂与 CRC-32 实时派生会话密钥，不再需要 `bydseed.bin` 文件或 `bydtab`/`smsdata` 分区。保持 `app0`/`app1` 偏移不变，便于已刷旧版固件的设备直接通过网页 OTA 升级。
 
-在管理页「设置 → 固件升级 (OTA)」上传同板型的应用镜像，可选对应方案目录中的 `app.bin`。升级写入备用槽，校验后重启切换，保留共用的 NVS 和 `smsdata`。重连后可通过 `GET /api/status` 的 `firmware.partition` 和 `firmware.nextPartition` 核对当前槽与备用槽。
+在管理页「设置 → 固件升级 (OTA)」上传同板型的应用镜像，可选对应方案目录中的 `app.bin`。升级写入备用槽，校验后重启切换，保留共用的 NVS。重连后可通过 `GET /api/status` 的 `firmware.partition` 和 `firmware.nextPartition` 核对当前槽与备用槽。

@@ -12,50 +12,116 @@ data class WatchQrMaterial(
     val carMac: String,
     val password28Hex: String,
     val ownerPhone: String,
-    val phoneCandidates: List<String>
-)
+    val phoneCandidates: List<String>,
+    val dkHexLen: Int = 0,
+    val keySlot: Int? = null,
+    val expireTime: Long? = null,
+    val diagnosticsJson: String = "",
+    val dkHex: String = "",
+    val protocol: Int? = null
+) {
+    val keyFamily get() = family
+    override fun toString() = "WatchQrMaterial($family)"
+}
 
 internal object WatchKeyExtractor {
-    private val DK_KEYS = arrayOf("dk", "bluetoothDk", "watchBlueToothKey", "empowerBluetoothKey")
+    private val DK_KEYS = arrayOf("dk", "dkey", "dKey", "digitalKey", "bluetoothDk", "watchDk", "watchBlueToothKey", "empowerBluetoothKey")
     private val PWD_KEYS = arrayOf("blueToothPassword", "bluetoothPassword", "btPassword", "shared_bt_password")
     private val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
-    private val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
+    private val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress", "macAddress", "bleMac", "carMac")
     private val PHONE_KEYS = arrayOf(
         "shared_bt_phone", "phone", "mobile", "phoneNo", "userPhone", "mobilePhone",
         "bluetoothPhone", "btPhone", "account", "username", "phoneNumber"
     )
     private val PHONE_REGEX = Regex("(?<!\\d)1\\d{10}(?!\\d)")
 
-    fun extract(vehicleInfo: JSONObject?, blueInfo: JSONObject?): WatchQrMaterial? {
-        val dk = deepStr(vehicleInfo, DK_KEYS).ifEmpty { deepStr(blueInfo, DK_KEYS) }
-        val pwdRaw = deepStr(vehicleInfo, PWD_KEYS).ifEmpty { deepStr(blueInfo, PWD_KEYS) }
-        val proto = deepStr(vehicleInfo, PROTO_KEYS).ifEmpty { deepStr(blueInfo, PROTO_KEYS) }
-        val macRaw = deepStr(vehicleInfo, MAC_KEYS).ifEmpty { deepStr(blueInfo, MAC_KEYS) }
-        val phoneDirect = deepStr(vehicleInfo, PHONE_KEYS).ifEmpty { deepStr(blueInfo, PHONE_KEYS) }
-            .filter { it.isDigit() }
+    private val SLOT_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber", "keyNo", "bluetoothKeyNo", "dkSlot", "keySlot")
+    private val EXPIRY_KEYS = arrayOf("empowerExpireTime", "keyValidTo", "expireTime")
+    private val dkPattern = Regex("[0-9a-fA-F]{2,64}")
 
-        val family = when {
-            dk.isNotEmpty() -> "dk"
-            pwdRaw.isNotEmpty() -> "legacy"
-            proto == "0" -> "legacy"
-            else -> ""
+    private fun objects(node: Any?, depth: Int = 0): Sequence<JSONObject> = sequence {
+        if (depth > 32) return@sequence
+        when (node) {
+            is JSONObject -> {
+                yield(node)
+                for (name in node.keys()) yieldAll(objects(node.opt(name), depth + 1))
+            }
+            is JSONArray -> for (i in 0 until node.length()) yieldAll(objects(node.opt(i), depth + 1))
         }
-        if (family.isEmpty()) return null
+    }
 
+    fun extract(vehicleInfo: JSONObject?, blueInfo: JSONObject?): WatchQrMaterial? {
+        if (vehicleInfo == null && blueInfo == null) return null
+        val nodes = (objects(vehicleInfo) + objects(blueInfo)).toList()
+        fun values(keys: Array<String>) = nodes.asSequence().flatMap { obj ->
+            keys.asSequence().mapNotNull { name ->
+                when (val value = obj.opt(name)) {
+                    is String, is Number -> value.toString().trim()
+                    else -> null
+                }
+            }
+        }
+        fun byteField(keys: Array<String>) = values(keys).firstNotNullOfOrNull {
+            it.toIntOrNull()?.takeIf { n -> n in 0..255 }
+        }
+
+        var dkHex = ""
+        var dkHexLen = 0
+        var emptyDk = false
+        for (obj in nodes) for (name in DK_KEYS) {
+            if (!obj.has(name)) continue
+            val value = obj.opt(name)
+            if (obj.isNull(name) || value is String && value.isBlank()) emptyDk = true
+            if (dkHexLen == 0 && value is String) {
+                val cleaned = value.trim()
+                if (cleaned.length % 2 == 0 && dkPattern.matches(cleaned)) {
+                    dkHex = cleaned.lowercase(java.util.Locale.ROOT)
+                    dkHexLen = dkHex.length
+                }
+            }
+        }
+        val normalizedPwd = values(PWD_KEYS).map(::resolvePwd28Hex).firstOrNull { it.isNotEmpty() }.orEmpty()
+        val normalizedMac = values(MAC_KEYS).firstNotNullOfOrNull(LegacyKeyConfig::normalizeMac).orEmpty()
+        val protocol = byteField(PROTO_KEYS)
+        val state = byteField(arrayOf("authBluetoothProtocolState"))
+        val slot = byteField(SLOT_KEYS)
+        val expiry = values(EXPIRY_KEYS).firstNotNullOfOrNull { it.toLongOrNull()?.takeIf { n -> n > 0 } }
+        val family = when {
+            dkHexLen > 0 -> "dk"
+            normalizedPwd.isNotEmpty() -> "legacy"
+            protocol == 1 || emptyDk -> "dk_unissued"
+            else -> "unknown"
+        }
+        val diagnostics = JSONObject()
+            .put("keyFamily", family)
+            .put("protocol", protocol ?: JSONObject.NULL)
+            .put("state", state ?: JSONObject.NULL)
+            .put("hasDk", dkHexLen > 0)
+            .put("dkHexLen", dkHexLen)
+            .put("keySlot", slot ?: JSONObject.NULL)
+            .put("hasMac", normalizedMac.isNotEmpty())
+            .put("hasPassword", normalizedPwd.isNotEmpty())
+            .put("hasExpiry", expiry != null)
+            .put("vinLen", values(arrayOf("vin", "VIN")).firstOrNull { it.isNotEmpty() }?.length ?: 0)
+            .toString()
+        if (family != "legacy") {
+            return WatchQrMaterial(family, normalizedMac, "", "", emptyList(), dkHexLen, slot, expiry, diagnostics, dkHex, protocol)
+        }
+        val phoneDirect = values(PHONE_KEYS).map { it.filter(Char::isDigit) }
+            .firstOrNull(LegacyKeyConfig::validPhone).orEmpty()
         val cands = LinkedHashSet<String>()
         if (LegacyKeyConfig.validPhone(phoneDirect)) cands.add(phoneDirect)
         collectPhones(vehicleInfo, cands)
         collectPhones(blueInfo, cands)
         val candList = cands.toList()
         val effectivePhone = if (LegacyKeyConfig.validPhone(phoneDirect)) phoneDirect else candList.firstOrNull().orEmpty()
-        val normalizedMac = LegacyKeyConfig.normalizeMac(macRaw).orEmpty()
-        val normalizedPwd = resolvePwd28Hex(pwdRaw)
         return WatchQrMaterial(
             family = family,
             carMac = normalizedMac,
             password28Hex = normalizedPwd,
             ownerPhone = effectivePhone,
-            phoneCandidates = candList
+            phoneCandidates = candList,
+            diagnosticsJson = diagnostics
         )
     }
 
@@ -71,33 +137,6 @@ internal object WatchKeyExtractor {
         } catch (_: Throwable) {
             ""
         }
-    }
-
-    private fun deepStr(root: Any?, keys: Array<String>): String {
-        val hit = LinkedHashSet<String>()
-        fun walk(node: Any?, depth: Int) {
-            if (node == null || depth > 6) return
-            when (node) {
-                is JSONObject -> {
-                    for (k in keys) {
-                        if (!node.has(k)) continue
-                        val s = node.optString(k, "").trim()
-                        if (s.isNotEmpty() && !s.equals("null", ignoreCase = true) && s != "0") {
-                            hit.add(s)
-                        } else if ((k.startsWith("auth") || k.contains("Protocol")) && s.isNotEmpty()) {
-                            hit.add(s)
-                        }
-                    }
-                    val it = node.keys()
-                    while (it.hasNext()) walk(node.opt(it.next()), depth + 1)
-                }
-                is JSONArray -> {
-                    for (i in 0 until node.length()) walk(node.opt(i), depth + 1)
-                }
-            }
-        }
-        walk(root, 0)
-        return hit.firstOrNull().orEmpty()
     }
 
     private fun collectPhones(node: Any?, out: MutableSet<String>) {
@@ -419,8 +458,8 @@ object WatchQrManager {
                 if (!isCurrent(myGen)) return true
                 val v = try { client.vehicleInfo() } catch (_: Throwable) { null }
                 val w = try { client.watchBlueInfo() } catch (_: Throwable) { null }
-                material = WatchKeyExtractor.extract(v, w)
-                if (material != null) break
+                material = WatchKeyExtractor.extract(v, w) ?: material
+                if (material?.family in listOf("dk", "legacy")) break
                 Thread.sleep(1500)
             }
             if (material == null) {
