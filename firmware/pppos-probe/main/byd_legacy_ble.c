@@ -534,18 +534,16 @@ static bool link_failure(attempt_t *attempt, const char *reason, int rc)
     return false;
 }
 
-static bool discover(uint16_t conn, int64_t total_deadline, byd_legacy_gatt_t *handles, attempt_t *attempt,
-                     bool unlock_probe)
+static bool discover(uint16_t conn, int64_t total_deadline, byd_legacy_gatt_t *handles, attempt_t *attempt)
 {
     link_event_t found = {0};
     void *arg = (void *)request.id;
     int64_t deadline = step_deadline(total_deadline, DISCOVER_MS);
     const ble_uuid_t *const services[] = {&byd_dk_service.u, &service_legacy.u, &service_legacy_full.u};
-    // Isolate the tested service on cars advertising both families. Ordinary
-    // Legacy control retains its existing discovery order for compatibility.
-    size_t first_service = unlock_probe && !request.dk ? 1 : 0;
+    // Both Legacy and DK vehicles share the 128-bit BYD AUTO service UUID; Legacy
+    // also falls back to 0x3008 for older cars. Family separation is by auth codec.
     size_t service_count = request.dk ? 1 : sizeof(services) / sizeof(services[0]);
-    for (size_t i = first_service; i < service_count && !found.first; ++i) {
+    for (size_t i = 0; i < service_count && !found.first; ++i) {
         if (now_ms() >= deadline) return link_failure(attempt, "ble_disc_svc", BLE_HS_ETIMEOUT);
         int rc = ble_gattc_disc_svc_by_uuid(conn, services[i], on_service, arg);
         rc = gatt_completion(rc, SERVICE, deadline, &found);
@@ -803,7 +801,7 @@ static byd_ble_result_t open_session(const byd_legacy_key_t *key, int64_t deadli
     session.hard_deadline = link.arrived_ms + RESIDENCE_MS;
     if (!use_cache) {
         set_stage("discover");
-        if (!discover(link.first, deadline, handles, attempt, !allow_cache)) return BLE_CTRL_FAIL_BEFORE_TX;
+        if (!discover(link.first, deadline, handles, attempt)) return BLE_CTRL_FAIL_BEFORE_TX;
     }
     set_stage("subscribe");
     byd_ble_result_t result = BLE_CTRL_FAIL_BEFORE_TX;
@@ -955,7 +953,7 @@ static byd_ble_result_t open_dk_session(int64_t deadline, unsigned epoch, const 
     out->stage = "discover";
     byd_ble_dk_stage(out->stage);
     started = now_ms();
-    bool found = discover(link.first, deadline, &handles, &attempt, probe_type != NULL);
+    bool found = discover(link.first, deadline, &handles, &attempt);
     byd_ble_dk_log(out->stage, now_ms() - started, attempt.rc, 0, 0);
     if (!found) {
         out->message = attempt.reason;

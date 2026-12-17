@@ -1,4 +1,4 @@
-# QCBY ESP32 刷机与配网助手 v2.2.1
+# QCBY ESP32 刷机与配网助手 v2.2.2
 
 在 Windows 10/11 x64 上双击 `dist/QCBY-ESP32-Flasher.exe`，默认浏览器会打开本机向导。只需复制这一个 EXE，无需安装 Python、ESP-IDF 或额外手机助手。使用时保持助手窗口打开。
 
