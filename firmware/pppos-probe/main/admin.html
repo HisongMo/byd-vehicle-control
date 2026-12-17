@@ -69,6 +69,26 @@
     /* Action Buttons */
     .actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
     .door-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+    #unlock-current{margin-top:4px;word-break:keep-all;text-wrap:balance}
+    .unlock-notice{margin:12px 0;padding:9px 12px;background:var(--warn-bg);color:var(--warn-ink);border-radius:10px;font-size:13px}
+    .unlock-list{list-style:none;margin:12px 0 0;padding:0;font-size:14px;font-variant-numeric:tabular-nums}
+    .unlock-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center;border-top:1px solid var(--line);padding:10px 0}
+    .unlock-list li:last-child{padding-bottom:0}
+    .unlock-family{font-weight:650;color:var(--accent);white-space:nowrap}
+    .unlock-command{white-space:nowrap}
+    .unlock-list .pill{justify-self:end}
+    .unlock-list .label{grid-column:1;grid-row:2;overflow-wrap:anywhere}
+    .unlock-list .label:empty{display:none}
+    .unlock-list button{grid-column:2;grid-row:2;white-space:nowrap}
+    @media(max-width:619px){
+      .unlock-list button[hidden]+.label{grid-column:1/-1}
+    }
+    @media(min-width:620px){
+      .unlock-list li{grid-template-columns:215px 85px minmax(0,1fr) 78px}
+      .unlock-list .pill{justify-self:start}
+      .unlock-list .label{grid-column:3;grid-row:1}
+      .unlock-list button{grid-column:4;grid-row:1}
+    }
     .legacy-storage{border-top:1px solid var(--line);margin-top:16px;padding-top:4px}
     button{font:inherit;font-size:14px;font-weight:650;border:1px solid var(--accent);border-radius:10px;background:var(--accent);color:#fff;padding:9px 14px;cursor:pointer;transition:opacity .15s,background .15s}
     button:hover:not(:disabled){background:var(--accent-hover)}
@@ -210,6 +230,21 @@
         </div>
         <p class="note" id="control-result" role="status"></p>
         <p class="note" id="control-channel"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="unlock-test-heading">
+        <div class="bar">
+          <h2 id="unlock-test-heading">解锁组合自动测试</h2>
+          <span class="pill" id="unlock-count" data-tone="muted">0 / 0</span>
+        </div>
+        <p class="label" id="unlock-current">正在读取当前配置…</p>
+        <p class="unlock-notice" id="unlock-notice">正在检查老钥匙与新钥匙（DK）是否就绪…</p>
+        <div class="actions">
+          <button type="button" id="unlock-start" aria-describedby="unlock-notice" disabled>开始自动测试</button>
+          <button type="button" id="unlock-stop" class="danger" hidden>停止测试</button>
+        </div>
+        <p class="note" id="unlock-feedback" role="status"></p>
+        <ol class="unlock-list" id="unlock-list" aria-label="解锁组合测试结果"></ol>
       </section>
 
       <section class="panel" id="vehicle-overview" aria-labelledby="vehicle-heading">
@@ -394,6 +429,11 @@
               <p class="label" style="margin-top:4px">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
             </div>
           </div>
+          <label class="field-label" for="legacy-unlock-cmd">解锁指令码</label>
+          <select id="legacy-unlock-cmd">
+            <option value="05">主解锁（0x05 · 推荐默认）</option>
+            <option value="06">备解锁（0x06）</option>
+          </select>
           <label class="field-label" for="legacy-mac">车机 MAC</label>
           <input id="legacy-mac" maxlength="17" spellcheck="false">
           <div class="grid-2">
@@ -444,6 +484,13 @@
                 <option value="1">随机（Random · 仅连不上时切）</option>
               </select>
               <p class="label" style="margin-top:4px">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
+            </div>
+            <div>
+              <label class="field-label" for="dk-unlock-cmd">解锁指令码</label>
+              <select id="dk-unlock-cmd">
+                <option value="05">主解锁（0x05 · 推荐默认）</option>
+                <option value="06">备解锁（0x06）</option>
+              </select>
             </div>
             <div>
               <label class="field-label" for="dk-slot">钥匙槽位（keySlot）</label>
@@ -666,6 +713,10 @@
       ble_seed_invalid: '老钥匙内置认证帧校验异常，请重新刷写固件。',
       ble_radio_busy: '暂时无法借用蓝牙连接。',
       ble_connect: '未能找到或连接车机。',
+      ble_connect_timeout: '连接超时',
+      ble_disconnect_timeout: '断开车机连接超时',
+      ble_link_unavailable: '车机蓝牙连接已断开',
+      dk_not_configured: '请先配置新钥匙。',
       ble_disc_svc: '未能发现车机蓝牙服务。',
       ble_disc_chr: '未能发现车机蓝牙特征。',
       ble_disc_dsc: '未能发现车机通知描述符。',
@@ -730,7 +781,7 @@
     });
     const logTagLabels = { ble: '蓝牙', auto: '自动', ctrl: '控车', '4g': '4G', wifi: 'Wi‑Fi', sys: '系统' };
     const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
-    let updateInProgress = false;
+    let statusRequest = null;
     let devicesInProgress = false;
     let logsInProgress = false;
     let mutationInProgress = false;
@@ -753,6 +804,12 @@
     let dkConfigured = false;
     let legacyConfigured = false;
     let lastDkConfigKey = '';
+    let savedUnlockCmd = '';
+    let unlockKey = '';
+    let unlockRows = [];
+    let unlockReady = false;
+    let completedUnlockKey = '';
+    let stopUnlockTest = false;
     let controlId = '';
     let controlReceipt = null;
     let bleReady = false;
@@ -771,9 +828,16 @@
       byId('refresh').disabled = mutationInProgress || !refreshAvailable;
       byId('clear').disabled = mutationInProgress || !configured;
       byId('forget').disabled = mutationInProgress || !wifiConfigured;
+      byId('token-form').querySelector('button').disabled = mutationInProgress;
+      byId('wifi-form').querySelector('button').disabled = mutationInProgress;
       const locked = mutationInProgress || otaBusy || Boolean(controlReceipt && Date.now() < controlReceipt.expires);
       byId('unlock').disabled = locked || !canControl;
       byId('lock').disabled = byId('unlock').disabled;
+      const probeLocked = locked || legacyBusy || !unlockReady;
+      byId('unlock-start').disabled = probeLocked || blePairing;
+      for (const row of unlockRows) {
+        row.apply.disabled = probeLocked || !row.ok || completedUnlockKey !== unlockKey;
+      }
       byId('legacy-save').disabled = locked || legacyBusy;
       byId('legacy-disconnect').disabled = mutationInProgress || !legacyConnected;
       byId('legacy-clear-creds').disabled = locked || legacyBusy || !legacyHasCreds;
@@ -849,13 +913,17 @@
       }
     }
 
-    function renderDk(dk, legacy, family) {
-      dkConfigured = Boolean(dk.configured);
-      legacyConfigured = Boolean(legacy.carMac && legacy.hasUid && legacy.hasPwd);
+    function renderActiveKey(family) {
       activeKey = family || (legacyConfigured ? 'legacy' : 'none');
       const badge = byId('active-key');
       badge.textContent = activeKey === 'dk' ? '新钥匙 DK' : activeKey === 'legacy' ? '老钥匙 Legacy' : '未配置';
       badge.dataset.tone = activeKey === 'none' ? 'muted' : 'ok';
+    }
+
+    function renderDk(dk, legacy, family) {
+      dkConfigured = Boolean(dk.configured);
+      legacyConfigured = Boolean(legacy.carMac && legacy.hasUid && legacy.hasPwd);
+      renderActiveKey(family);
       const state = byId('dk-state');
       state.textContent = !dkConfigured ? '未配置' : dk.state === 'ready' ? '已鉴权' :
         dk.state && dk.state !== 'idle' ? dk.state : dk.active ? '已启用' : '已配置';
@@ -877,7 +945,17 @@
       const legacy = data.legacy || {};
       renderLegacy(legacy, has4g);
       const dk = data.dk || {};
-      renderDk(dk, legacy, data.keyFamily);
+      renderDk(dk, legacy, data.activeKey || data.keyFamily);
+      const key = activeKey === 'dk' ? dk : legacy;
+      const cmd = control.unlockCmd || key.unlockCmd || '05';
+      renderUnlockPlan(legacy, dk, cmd);
+      unlockReady = unlockRows.length > 0 && !control.pending;
+      if (savedUnlockCmd !== cmd) {
+        savedUnlockCmd = cmd;
+        byId('legacy-unlock-cmd').value = byId('dk-unlock-cmd').value = cmd;
+      }
+      byId('unlock-current').textContent = activeKey !== 'none' && key.ready ?
+        '当前配置：' + unlockLabel(activeKey, key.carAddrType, cmd) : '当前配置：尚未启用可用的车机钥匙。';
       if (activeKey === 'dk') byId('control-policy').textContent = has4g ? legacyModes.ble_first : legacyModes.ble_only;
       const cloudReady = has4g && data.network === 'online' && configured && data.result !== 'auth_rejected';
       const bleReady = activeKey === 'dk' ? dk.ready : legacy.ready && legacy.mode !== 'cloud_only';
@@ -1306,22 +1384,26 @@
       }
     }
 
-    async function update() {
-      if (updateInProgress || otaRebooting) return;
-      updateInProgress = true;
+    async function update(force = false) {
+      if ((statusRequest && !force) || otaRebooting) return;
+      // A post-apply refresh supersedes any poll started before the save.
+      const request = statusRequest = {};
       try {
         const response = await fetch('/api/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
         if (!response.ok) throw new Error('status');
-        render(await response.json());
+        const data = await response.json();
+        if (request === statusRequest) render(data);
       } catch {
+        if (request !== statusRequest) return;
         byId('network').textContent = '连接中断';
         byId('network').dataset.tone = 'warn';
         refreshAvailable = false;
         canControl = false;
+        unlockReady = false;
         otaTarget = '';
         updateButtons();
       } finally {
-        updateInProgress = false;
+        if (request === statusRequest) statusRequest = null;
       }
     }
 
@@ -1398,6 +1480,210 @@
     byId('unlock').addEventListener('click', () => submitControl('unlock'));
     byId('lock').addEventListener('click', () => submitControl('lock'));
 
+    function unlockLabel(keyFamily, addrType, cmd) {
+      return (keyFamily === 'dk' ? '新钥匙 (DK)' : '老钥匙 (Legacy)') +
+        (addrType === 1 ? ' + 随机 (Random)' : ' + 公开 (Public)') +
+        (cmd === '06' ? ' + 备解锁 (0x06)' : ' + 主解锁 (0x05)');
+    }
+
+    function createUnlockRow(keyFamily, addrType, cmd) {
+      const item = document.createElement('li');
+      const name = document.createElement('span');
+      const family = document.createElement('span');
+      family.className = 'unlock-family';
+      family.textContent = keyFamily === 'dk' ? '新钥匙' : '老钥匙';
+      const command = document.createElement('span');
+      command.className = 'unlock-command';
+      command.textContent = cmd === '06' ? '备解锁 0x06' : '主解锁 0x05';
+      name.append(family, addrType === 1 ? ' + 随机 + ' : ' + 公开 + ', command);
+      const badge = document.createElement('span');
+      badge.className = 'pill';
+      badge.dataset.tone = 'muted';
+      badge.textContent = '等待中';
+      const detail = document.createElement('span');
+      detail.className = 'label';
+      const apply = document.createElement('button');
+      apply.type = 'button';
+      apply.className = 'sm secondary';
+      apply.textContent = '一键应用';
+      apply.setAttribute('aria-label', '一键应用 ' + unlockLabel(keyFamily, addrType, cmd));
+      apply.hidden = apply.disabled = true;
+      const row = { keyFamily, addrType, cmd, badge, apply, detail, ok: false };
+      apply.addEventListener('click', () => applyUnlock(row));
+      item.append(name, badge, apply, detail);
+      byId('unlock-list').append(item);
+      return row;
+    }
+
+    function renderUnlockPlan(legacy, dk, cmd) {
+      const legacyReady = Boolean(legacy.ready);
+      const dkReady = Boolean(dk.ready);
+      // Include both keys, even when inactive. Revisions also catch credential
+      // replacement at the same MAC without exposing the credentials.
+      const key = JSON.stringify([activeKey, cmd, legacyReady, legacy.configRevision, legacy.carMac,
+        legacy.carAddrType, legacy.hasUid, legacy.hasPwd, legacy.mode, legacy.preconnect, legacy.unlockCmd,
+        dkReady, dk.configured, dk.configRevision, dk.carMac, dk.carAddrType, dk.keySlot,
+        dk.dkLen, dk.protocol, dk.expireTime, dk.unlockCmd]);
+      if (key === unlockKey) return;
+      if (unlockKey) {
+        unlockFeedback.textContent = completedUnlockKey ? '钥匙配置已变更，请重新测试。' : '';
+      }
+      unlockKey = key;
+      completedUnlockKey = '';
+      byId('unlock-list').replaceChildren();
+      unlockRows = [];
+      const families = [];
+      if (legacyReady) families.push('legacy');
+      if (dkReady) families.push('dk');
+      for (const family of families) {
+        for (const addrType of [0, 1]) {
+          for (const code of ['05', '06']) unlockRows.push(createUnlockRow(family, addrType, code));
+        }
+      }
+      const total = unlockRows.length;
+      byId('unlock-count').textContent = '0 / ' + total;
+      byId('unlock-count').dataset.tone = 'muted';
+      byId('unlock-start').textContent = total ? '开始自动测试（' + total + ' 组）' : '开始自动测试';
+      const warning = '会实际向车机发送解锁指令，请人在车旁使用';
+      const hint = legacyReady && dkReady ? '老钥匙与新钥匙均已就绪，将依次实测全部 8 组组合（' + warning + '）。' :
+        legacyReady ? '当前仅老钥匙就绪，将测试老钥匙 4 组（新钥匙未配置，自动跳过）。' + warning + '。' :
+        dkReady ? '当前仅新钥匙（DK）就绪，将测试新钥匙 4 组（老钥匙未配置，自动跳过）。' + warning + '。' :
+        '请先在设置中配置至少一套可用的老钥匙或新钥匙（DK）。';
+      byId('unlock-notice').textContent = hint + (total ? '测试期间不修改配置，全部测完后可手动点「一键应用」。' : '');
+    }
+
+    const unlockFeedback = byId('unlock-feedback');
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    async function postUnlock(path, body) {
+      const response = await fetch(path, {
+        method: 'POST', headers: { 'X-QCBY-Local': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(40000)
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        const error = response.status === 409 ? '设备正忙，请稍后重试。' :
+          response.status === 503 ? '开发板暂时无法启动测试。' : result.error || '请求失败';
+        return { ok: false, error };
+      }
+      return result;
+    }
+
+    async function applyUnlock(row) {
+      if (mutationInProgress || row.apply.disabled || !row.ok || !unlockRows.includes(row) ||
+          completedUnlockKey !== unlockKey) return;
+      mutationInProgress = true;
+      updateButtons();
+      unlockFeedback.textContent = '正在保存解锁组合…';
+      let message;
+      try {
+        const r = await postUnlock('/api/ble/apply-unlock-profile',
+          { keyFamily: row.keyFamily, addrType: row.addrType, unlockCmd: row.cmd });
+        if (r.ok && r.keyFamily === row.keyFamily && r.carAddrType === row.addrType && r.unlockCmd === row.cmd) {
+          renderActiveKey(r.keyFamily);
+          byId(r.keyFamily + '-addr-type').value = String(r.carAddrType);
+          savedUnlockCmd = byId('legacy-unlock-cmd').value = byId('dk-unlock-cmd').value = r.unlockCmd;
+          const label = unlockLabel(r.keyFamily, r.carAddrType, r.unlockCmd);
+          byId('unlock-current').textContent = '当前配置：' + label;
+          message = '已应用：' + label;
+        } else {
+          message = r.error || '请刷新并核对当前钥匙与配置。';
+        }
+      } catch {
+        message = '未收到保存回执，请核对当前配置。';
+      } finally {
+        await update(true);
+        unlockFeedback.textContent = message;
+        mutationInProgress = false;
+        updateButtons();
+      }
+    }
+
+    async function testUnlockRow(row) {
+      row.badge.textContent = '测试中…';
+      row.badge.dataset.tone = 'warn';
+      const started = performance.now();
+      let elapsedMs;
+      try {
+        const r = await postUnlock('/api/ble/test-unlock',
+          { keyFamily: row.keyFamily, addrType: row.addrType, cmd: row.cmd });
+        if (r.error) {
+          row.detail.textContent = r.error;
+        } else if (r.keyFamily !== row.keyFamily || r.addrType !== row.addrType || r.cmdHex !== row.cmd) {
+          row.detail.textContent = '回执与测试组合不符，请核对当前钥匙。';
+        } else {
+          row.ok = r.ok === true && r.status === 1;
+          elapsedMs = r.elapsedMs;
+          const status = r.status == null ? '' : r.status.toString(16).toUpperCase().padStart(2, '0');
+          const reason = row.ok ? '成功' : status ? '车机拒绝 0x' + status :
+            r.message === 'ble_ctrl_no_ack' ? '已发送无确认，请核对车辆状态。' : controlReasons[r.message] || '未收到有效的车机确认。';
+          row.detail.textContent = reason + (row.ok && status ? ' (status=' + status + ')' : '');
+        }
+      } catch {
+        row.detail.textContent = '未收到开发板回执，请核对车辆实际状态。';
+      }
+      const elapsed = Number.isFinite(elapsedMs) ? elapsedMs : '请求耗时 ' + Math.round(performance.now() - started);
+      row.detail.textContent = elapsed + ' ms · ' + row.detail.textContent;
+      row.badge.textContent = row.ok ? '可用' : '失败';
+      row.badge.dataset.tone = row.ok ? 'ok' : 'warn';
+    }
+
+    byId('unlock-stop').addEventListener('click', () => {
+      stopUnlockTest = true;
+      byId('unlock-stop').disabled = true;
+      unlockFeedback.textContent = '正在停止，不再发送下一组指令…';
+    });
+
+    byId('unlock-start').addEventListener('click', async () => {
+      if (mutationInProgress || byId('unlock-start').disabled) return;
+      mutationInProgress = true;
+      stopUnlockTest = false;
+      completedUnlockKey = '';
+      const plan = unlockRows;
+      const count = byId('unlock-count');
+      count.textContent = '0 / ' + plan.length;
+      count.dataset.tone = 'muted';
+      byId('unlock-stop').hidden = byId('unlock-stop').disabled = false;
+      for (const row of plan) {
+        row.ok = false;
+        row.apply.hidden = true;
+        row.badge.dataset.tone = 'muted';
+        row.badge.textContent = '等待中';
+        row.detail.textContent = '';
+      }
+      updateButtons();
+      let done = 0;
+      try {
+        for (const row of plan) {
+          if (stopUnlockTest || plan !== unlockRows) break;
+          unlockFeedback.textContent = '正在测试第 ' + (done + 1) + ' 组 · ' + unlockLabel(row.keyFamily, row.addrType, row.cmd);
+          await testUnlockRow(row);
+          if (plan !== unlockRows) break;
+          count.textContent = ++done + ' / ' + plan.length;
+          if (done < plan.length && !stopUnlockTest) await sleep(600);
+        }
+        if (plan !== unlockRows) {
+          unlockFeedback.textContent = '钥匙配置已变更，请重新测试。';
+        } else if (done < plan.length) {
+          for (const row of plan.slice(done)) row.badge.textContent = '已取消';
+          unlockFeedback.textContent = '测试已停止，当前配置未修改。';
+        } else {
+          completedUnlockKey = unlockKey;
+          const passed = plan.filter(row => row.ok);
+          for (const row of passed) row.apply.hidden = false;
+          if (passed.length) passed[0].badge.textContent = '可用 · 推荐';
+          count.dataset.tone = passed.length ? 'ok' : 'warn';
+          unlockFeedback.textContent = passed.length ?
+            '测试完成，' + passed.length + ' 组可用。请选择要应用的组合。' : '测试完成，未找到可用组合。请核对车机 MAC 和钥匙配置。';
+        }
+      } finally {
+        byId('unlock-stop').hidden = true;
+        mutationInProgress = false;
+        updateButtons();
+        setTimeout(update, 350);
+      }
+    });
+
     document.querySelectorAll('[data-probe]').forEach(button => button.addEventListener('click', async () => {
       if (mutationInProgress) return;
       const cmd = button.dataset.probe;
@@ -1470,7 +1756,8 @@
         return;
       }
       if (await sendDk('/api/dk/config', {
-        carMac, carAddrType: Number(byId('dk-addr-type').value), keySlot: byId('dk-slot').valueAsNumber, dk
+        carMac, carAddrType: Number(byId('dk-addr-type').value), keySlot: byId('dk-slot').valueAsNumber, dk,
+        unlockCmd: byId('dk-unlock-cmd').value
       }, '新钥匙已保存并启用。')) secret.value = '';
     });
     byId('dk-clear').addEventListener('click', async () => {
@@ -1522,6 +1809,7 @@
       }
       const fields = ['mode=' + byId('legacy-mode').value, 'car_addr_type=' + byId('legacy-addr-type').value];
       fields.push('preconnect=' + (byId('legacy-preconnect').checked ? '1' : '0'));
+      fields.push('unlock_cmd=' + byId('legacy-unlock-cmd').value);
       if (mac) fields.push('car_mac=' + mac);
       if (uid) fields.push('uid11=' + uid);
       if (pwd) fields.push('pwd14=' + pwd);

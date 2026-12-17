@@ -719,7 +719,7 @@ static int gatt_hid_access(uint16_t conn_handle, uint16_t attr_handle,
     static const uint8_t manufacturer[] = "QCBY";
     static const uint8_t pnp_id[] = {0x02, 0xE5, 0x02, 0x01, 0x00, 0x01, 0x00};
     static const uint8_t battery_level[] = {100};
-    static const uint8_t hid_information[] = {0x11, 0x01, 0x00, 0x02};
+    static const uint8_t hid_information[] = {0x11, 0x01, 0x00, 0x03}; // HID 1.11, RemoteWake | NormallyConnectable
     static const uint8_t report_protocol[] = {0x01};
     static const uint8_t input_report[] = {0x00};
     static const uint8_t report_reference[] = {0x01, 0x01};
@@ -1347,9 +1347,10 @@ static void apply_adv_mode(adv_mode_t desired, uint8_t own_addr_type)
         adv_params.itvl_min = 96;   // 60 ms
         adv_params.itvl_max = 160;  // 100 ms
     } else {
-        // Low-rate reconnect advertising minimizes radio contention with monitor scan.
-        adv_params.itvl_min = 800;  // 500 ms
-        adv_params.itvl_max = 1200; // 750 ms
+        // Fast HOGP background reconnect interval (152.5-211.25 ms) catches narrow
+        // Android/HyperOS and iOS screen-off scan windows while using <1% airtime.
+        adv_params.itvl_min = 244;  // 152.5 ms
+        adv_params.itvl_max = 338;  // 211.25 ms
     }
 
     rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event_cb, NULL);

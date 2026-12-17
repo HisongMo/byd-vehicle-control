@@ -420,6 +420,8 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddBoolToObject(control_json, "pending", state.command_pending);
     xSemaphoreGive(state_mutex);
     cJSON_AddItemToObject(root, "control", control_json);
+    const char *unlock_cmd = byd_legacy_unlock_cmd() == BYD_CMD_UNLOCK_ALT ? "06" : "05";
+    cJSON_AddStringToObject(control_json, "unlockCmd", unlock_cmd);
 
     cJSON_AddBoolToObject(ble_json, "ready", ble.ready);
     cJSON_AddBoolToObject(ble_json, "scanning", ble.scanning);
@@ -456,7 +458,9 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddItemToObject(root, "ble", ble_json);
 
     cJSON_AddStringToObject(legacy_json, "mode", byd_legacy_mode_name(legacy.mode));
+    cJSON_AddStringToObject(legacy_json, "unlockCmd", unlock_cmd);
     cJSON_AddBoolToObject(legacy_json, "ready", legacy.ready);
+    cJSON_AddNumberToObject(legacy_json, "configRevision", legacy.config_revision);
     cJSON_AddBoolToObject(legacy_json, "preconnect", legacy.preconnect);
     cJSON_AddBoolToObject(legacy_json, "connected", progress.connected);
     cJSON_AddBoolToObject(legacy_json, "authenticated", progress.authenticated);
@@ -475,6 +479,7 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddNumberToObject(legacy_json, "lastMs", (double)progress.last_ms);
     cJSON_AddItemToObject(root, "legacy", legacy_json);
     byd_key_family_t family = byd_key_active(&legacy);
+    cJSON_AddStringToObject(root, "activeKey", byd_key_family_name(family));
     cJSON_AddStringToObject(root, "keyFamily", byd_key_family_name(family));
     cJSON_AddItemToObject(root, "dk", byd_ble_dk_status(family));
 
@@ -694,6 +699,77 @@ static bool json_int(const cJSON *obj, const char *key, int *out)
     return true;
 }
 
+static uint8_t unlock_code(const cJSON *item)
+{
+    if (cJSON_IsNumber(item)) {
+        if (item->valuedouble == BYD_CMD_UNLOCK) return BYD_CMD_UNLOCK;
+        if (item->valuedouble == BYD_CMD_UNLOCK_ALT) return BYD_CMD_UNLOCK_ALT;
+    } else if (cJSON_IsString(item)) {
+        if (!strcmp(item->valuestring, "05")) return BYD_CMD_UNLOCK;
+        if (!strcmp(item->valuestring, "06")) return BYD_CMD_UNLOCK_ALT;
+    }
+    return 0;
+}
+
+static const char *const invalid_unlock_profile =
+    "钥匙类型须为 legacy 或 dk，地址类型须为 0 或 1，解锁指令须为 05 或 06。";
+
+static uint8_t read_unlock_profile(httpd_req_t *req, const char *field, uint8_t *addr_type,
+                                   byd_key_family_t *family)
+{
+    char body[128];
+    size_t len;
+    if (local_http_recv_body(req, body, sizeof(body), &len) != ESP_OK ||
+            len != strlen(body) || strstr(body, "\\u0000")) return 0;
+    cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "keyFamily");
+    const char *name = cJSON_GetStringValue(item);
+    *family = BYD_KEY_AUTO;
+    if (name && !strcmp(name, "legacy")) *family = BYD_KEY_LEGACY;
+    if (name && !strcmp(name, "dk")) *family = BYD_KEY_DK;
+    int addr;
+    uint8_t cmd = 0;
+    if (cJSON_IsObject(root) && cJSON_GetArraySize(root) == (item ? 3 : 2) &&
+            (!item || *family != BYD_KEY_AUTO) &&
+            json_int(root, "addrType", &addr) && (addr == 0 || addr == 1)) {
+        *addr_type = addr;
+        cmd = unlock_code(cJSON_GetObjectItemCaseSensitive(root, field));
+    }
+    cJSON_Delete(root);
+    return cmd;
+}
+
+// Call with the vehicle operation held. byd_key_active only selects a configured DK.
+static byd_key_family_t ready_key_family(void)
+{
+    byd_legacy_config_status_t legacy;
+    byd_legacy_get_config(&legacy);
+    byd_key_family_t family = byd_key_active(&legacy);
+    return family == BYD_KEY_LEGACY && !legacy.ready ? BYD_KEY_AUTO : family;
+}
+
+// Resolve the optional family under VEHICLE_OP_CONTROL. Explicit probes are
+// independent of the selected key and of the normal Legacy control policy.
+static const char *resolve_unlock_family(byd_key_family_t *family, uint8_t *current_addr)
+{
+    if (*family == BYD_KEY_AUTO) *family = ready_key_family();
+    if (*family == BYD_KEY_LEGACY) {
+        byd_legacy_config_status_t legacy;
+        byd_legacy_get_config(&legacy);
+        if (!legacy.ready) return "老钥匙未就绪，请检查车机 MAC、手机号和蓝牙密码。";
+        if (current_addr) *current_addr = legacy.car_addr_type;
+    } else if (*family == BYD_KEY_DK) {
+        byd_dk_key_t dk;
+        bool configured = byd_ble_dk_open_key(&dk);
+        if (current_addr) *current_addr = dk.car_addr_type;
+        mbedtls_platform_zeroize(&dk, sizeof(dk));
+        if (!configured) return "新钥匙（DK）未就绪，请先在设置中配置新钥匙。";
+    } else {
+        return "请先配置并启用可用的老钥匙或新钥匙（DK）。";
+    }
+    return NULL;
+}
+
 static uint8_t power_code(const cJSON *item)
 {
     if (cJSON_IsNumber(item)) {
@@ -784,6 +860,8 @@ static esp_err_t ble_config(httpd_req_t *req)
 typedef struct {
     httpd_req_t *req;
     byd_command_t cmd;
+    byd_key_family_t family;
+    uint8_t addr_type;
 } probe_job_t;
 
 static void probe_worker(void *arg)
@@ -791,12 +869,12 @@ static void probe_worker(void *arg)
     probe_job_t job = *(probe_job_t *)arg;
     free(arg);
     int64_t start = esp_timer_get_time();
-    byd_legacy_config_status_t legacy;
-    byd_legacy_get_config(&legacy);
-    byd_key_family_t family = byd_key_active(&legacy);
+    bool unlock = byd_unlock_command(job.cmd);
     const char *reason;
     uint8_t status_byte = 0;
-    byd_ble_result_t result = byd_ble_probe(family, job.cmd, &reason, &status_byte);
+    byd_ble_result_t result = unlock ?
+        byd_ble_probe_unlock(job.family, job.addr_type, job.cmd, &reason, &status_byte) :
+        byd_ble_probe(job.family, job.cmd, &reason, &status_byte);
     int64_t elapsed = (esp_timer_get_time() - start) / 1000;
     vehicle_operation_release(VEHICLE_OP_CONTROL);
     char hex[3];
@@ -804,8 +882,9 @@ static void probe_worker(void *arg)
     cJSON *json = cJSON_CreateObject();
     if (json) {
         cJSON_AddBoolToObject(json, "ok", result == BLE_CTRL_OK);
-        cJSON_AddStringToObject(json, "keyFamily", byd_key_family_name(family));
-        cJSON_AddStringToObject(json, "action", byd_power_command(job.cmd) ? "power_off" : "close_windows");
+        cJSON_AddStringToObject(json, "keyFamily", byd_key_family_name(job.family));
+        if (unlock) cJSON_AddNumberToObject(json, "addrType", job.addr_type);
+        else cJSON_AddStringToObject(json, "action", byd_power_command(job.cmd) ? "power_off" : "close_windows");
         cJSON_AddStringToObject(json, "cmdHex", hex);
         if (result == BLE_CTRL_OK || result == BLE_CTRL_REJECTED) cJSON_AddNumberToObject(json, "status", status_byte);
         else cJSON_AddNullToObject(json, "status");
@@ -815,6 +894,48 @@ static void probe_worker(void *arg)
     local_http_json(job.req, json);
     httpd_req_async_handler_complete(job.req);
     vTaskDelete(NULL);
+}
+
+static esp_err_t start_probe(httpd_req_t *req, uint8_t cmd, uint8_t addr_type, byd_key_family_t family)
+{
+    if (vehicle_operation_try_acquire(VEHICLE_OP_CONTROL) != VEHICLE_OP_IDLE) {
+        return local_http_error(req, "409 Conflict", "Vehicle operation busy", false);
+    }
+    if (byd_unlock_command(cmd)) {
+        const char *error = resolve_unlock_family(&family, NULL);
+        if (error) {
+            vehicle_operation_release(VEHICLE_OP_CONTROL);
+            return local_http_error(req, "400 Bad Request", error, false);
+        }
+    } else {
+        family = ready_key_family();
+    }
+    probe_job_t *job = malloc(sizeof(*job));
+    if (!job || httpd_req_async_handler_begin(req, &job->req) != ESP_OK) {
+        free(job);
+        vehicle_operation_release(VEHICLE_OP_CONTROL);
+        return local_http_error(req, "503 Service Unavailable", "Cannot start probe", false);
+    }
+    job->cmd = cmd;
+    job->family = family;
+    job->addr_type = addr_type;
+    if (xTaskCreate(probe_worker, "ble_probe", 5120, job, 4, NULL) != pdPASS) {
+        vehicle_operation_release(VEHICLE_OP_CONTROL);
+        local_http_error(job->req, "503 Service Unavailable", "Cannot start probe", false);
+        httpd_req_async_handler_complete(job->req);
+        free(job);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t ble_test_unlock(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    uint8_t addr_type;
+    byd_key_family_t family;
+    uint8_t cmd = read_unlock_profile(req, "cmd", &addr_type, &family);
+    if (!cmd) return local_http_error(req, "400 Bad Request", invalid_unlock_profile, true);
+    return start_probe(req, cmd, addr_type, family);
 }
 
 static esp_err_t ble_test_extra(httpd_req_t *req)
@@ -842,23 +963,7 @@ static esp_err_t ble_test_extra(httpd_req_t *req)
     }
     cJSON_Delete(root);
     if (!cmd) return local_http_error(req, "400 Bad Request", "Invalid BLE action or cmd", false);
-    if (vehicle_operation_try_acquire(VEHICLE_OP_CONTROL) != VEHICLE_OP_IDLE) {
-        return local_http_error(req, "409 Conflict", "Vehicle operation busy", false);
-    }
-    probe_job_t *job = malloc(sizeof(*job));
-    if (!job || httpd_req_async_handler_begin(req, &job->req) != ESP_OK) {
-        free(job);
-        vehicle_operation_release(VEHICLE_OP_CONTROL);
-        return local_http_error(req, "503 Service Unavailable", "Cannot start probe", false);
-    }
-    job->cmd = cmd;
-    if (xTaskCreate(probe_worker, "ble_probe", 5120, job, 4, NULL) != pdPASS) {
-        vehicle_operation_release(VEHICLE_OP_CONTROL);
-        local_http_error(job->req, "503 Service Unavailable", "Cannot start probe", false);
-        httpd_req_async_handler_complete(job->req);
-        free(job);
-    }
-    return ESP_OK;
+    return start_probe(req, cmd, 0, BYD_KEY_AUTO);
 }
 
 static esp_err_t update_token(httpd_req_t *req)
@@ -959,10 +1064,62 @@ static void end_legacy_settings(void)
     vehicle_operation_release(VEHICLE_OP_LEGACY);
 }
 
+static esp_err_t set_unlock_address(byd_key_family_t family, uint8_t addr_type)
+{
+    return family == BYD_KEY_DK ? byd_ble_dk_set_car_addr_type(addr_type) :
+                                  byd_legacy_set_car_addr_type(addr_type);
+}
+
+static esp_err_t apply_unlock_profile(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    uint8_t addr_type, previous_addr;
+    byd_key_family_t family;
+    uint8_t cmd = read_unlock_profile(req, "unlockCmd", &addr_type, &family);
+    if (!cmd) return local_http_error(req, "400 Bad Request", invalid_unlock_profile, true);
+    if (vehicle_operation_try_acquire(VEHICLE_OP_CONTROL) != VEHICLE_OP_IDLE) {
+        return local_http_error(req, "409 Conflict", "设备正忙，请稍后重试。", false);
+    }
+    const char *error = resolve_unlock_family(&family, &previous_addr);
+    if (error || !byd_legacy_begin_settings()) {
+        vehicle_operation_release(VEHICLE_OP_CONTROL);
+        return error ? local_http_error(req, "400 Bad Request", error, false) :
+                       local_http_error(req, "409 Conflict", "设备正忙，请稍后重试。", false);
+    }
+    // Each setter updates RAM only after committing its own NVS record. Undo
+    // earlier writes in reverse order if a later record cannot be saved.
+    byd_key_family_t previous_family = byd_key_selection();
+    esp_err_t err = byd_key_select(family);
+    if (err == ESP_OK) {
+        err = set_unlock_address(family, addr_type);
+        if (err == ESP_OK) {
+            err = byd_legacy_set_unlock_cmd(cmd);
+            if (err != ESP_OK && previous_addr != addr_type && set_unlock_address(family, previous_addr) != ESP_OK) {
+                event_log_add("ctrl", 'E', "无法恢复原车机地址类型");
+            }
+        }
+        if (err != ESP_OK && previous_family != family && byd_key_select(previous_family) != ESP_OK) {
+            event_log_add("ctrl", 'E', "无法恢复原钥匙类型");
+        }
+    }
+    // Address setters request disconnect even for an opcode-only change.
+    byd_legacy_end_settings();
+    vehicle_operation_release(VEHICLE_OP_CONTROL);
+    if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", "保存失败，请核对当前配置。", false);
+    cJSON *json = cJSON_CreateObject();
+    if (json) {
+        cJSON_AddBoolToObject(json, "ok", true);
+        cJSON_AddStringToObject(json, "keyFamily", byd_key_family_name(family));
+        cJSON_AddNumberToObject(json, "carAddrType", addr_type);
+        cJSON_AddStringToObject(json, "unlockCmd", cmd == BYD_CMD_UNLOCK_ALT ? "06" : "05");
+    }
+    return local_http_json(req, json);
+}
+
 static esp_err_t legacy_config(httpd_req_t *req)
 {
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
-    char body[160] = {0};
+    char body[192] = {0};
     size_t len = 0;
     esp_err_t err = local_http_recv_body(req, body, sizeof(body), &len);
     if (err == ESP_OK) {
@@ -1050,7 +1207,9 @@ static esp_err_t dk_settings_post(httpd_req_t *req)
         json = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
     }
     if (err == ESP_OK) {
-        if (!cJSON_IsObject(json)) err = ESP_ERR_INVALID_ARG;
+        const cJSON *unlock = cJSON_GetObjectItemCaseSensitive(json, "unlockCmd");
+        uint8_t cmd = unlock_code(unlock);
+        if (!cJSON_IsObject(json) || (!select && unlock && !cmd)) err = ESP_ERR_INVALID_ARG;
         else if (!begin_legacy_settings()) err = ESP_ERR_INVALID_STATE;
         else {
             if (select) {
@@ -1063,7 +1222,10 @@ static esp_err_t dk_settings_post(httpd_req_t *req)
                     err = legacy.car_mac[0] && legacy.has_uid && legacy.has_pwd ?
                         byd_key_select(BYD_KEY_LEGACY) : ESP_ERR_NOT_FOUND;
                 } else err = ESP_ERR_INVALID_ARG;
-            } else err = byd_ble_dk_save(json);
+            } else {
+                err = byd_ble_dk_save(json);
+                if (err == ESP_OK && unlock) err = byd_legacy_set_unlock_cmd(cmd);
+            }
             end_legacy_settings();
         }
     }
@@ -1210,12 +1372,10 @@ void local_admin_start(void)
     config.stack_size = 6144;
     config.open_fn = local_http_accept;
     config.max_open_sockets = 4;
-    config.max_uri_handlers = 27;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
     httpd_handle_t server;
-    ESP_ERROR_CHECK(httpd_start(&server, &config));
     static const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = page },
         { .uri = "/api/status", .method = HTTP_GET, .handler = status },
@@ -1239,13 +1399,17 @@ void local_admin_start(void)
         { .uri = "/api/ble/unbind", .method = HTTP_POST, .handler = ble_unbind },
         { .uri = "/api/ble/bind", .method = HTTP_POST, .handler = ble_bind },
         { .uri = "/api/ble/test-extra", .method = HTTP_POST, .handler = ble_test_extra },
+        { .uri = "/api/ble/test-unlock", .method = HTTP_POST, .handler = ble_test_unlock },
+        { .uri = "/api/ble/apply-unlock-profile", .method = HTTP_POST, .handler = apply_unlock_profile },
         { .uri = "/api/ble/config", .method = HTTP_GET, .handler = ble_config },
         { .uri = "/api/ble/config", .method = HTTP_POST, .handler = ble_config },
         { .uri = "/api/system/ota", .method = HTTP_POST, .handler = local_ota_upload },
         { .uri = "/api/logs", .method = HTTP_GET, .handler = get_logs },
         { .uri = "/api/logs/clear", .method = HTTP_POST, .handler = clear_logs },
     };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
+    config.max_uri_handlers = sizeof(routes) / sizeof(routes[0]);
+    ESP_ERROR_CHECK(httpd_start(&server, &config));
+    for (size_t i = 0; i < config.max_uri_handlers; ++i) {
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &routes[i]));
     }
     ESP_LOGI(TAG, "ADMIN_READY url=http://" ADMIN_IP);

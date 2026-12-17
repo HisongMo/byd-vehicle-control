@@ -30,13 +30,16 @@ typedef struct {
 #define GATT_CACHE_VERSION 1
 #define GATT_CACHE_KEY "gatt_cache"
 #define PRECONNECT_KEY "preconn_v1"
+#define UNLOCK_CMD_KEY "unlock_cmd_v1"
 
 static const char *const mode_names[] = {"ble_first", "ble_only", "cloud_only"};
 
 static SemaphoreHandle_t mutex;
 static bool in_use, selftest_ok, gatt_suspect;
 static bool preconnect = true;
+static uint8_t unlock_cmd = BYD_CMD_UNLOCK;
 static stored_config_t config;
+static uint32_t legacy_config_revision;
 static stored_gatt_t gatt_cache;
 
 static bool has_car(const stored_config_t *cfg)
@@ -82,6 +85,14 @@ static esp_err_t clear_gatt_locked(void)
     return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
+esp_err_t byd_legacy_clear_gatt(void)
+{
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t err = in_use ? ESP_ERR_INVALID_STATE : clear_gatt_locked();
+    xSemaphoreGive(mutex);
+    return err;
+}
+
 void byd_legacy_store_init(void)
 {
     mutex = xSemaphoreCreateMutex();
@@ -91,6 +102,7 @@ void byd_legacy_store_init(void)
     else ESP_LOGE("byd_legacy", "BYD_LEGACY_SELFTEST_FAILED");
     nvs_handle_t nvs;
     preconnect = true;
+    unlock_cmd = BYD_CMD_UNLOCK;
     gatt_suspect = false;
 #if CONFIG_QCBY_ENABLE_4G_MODEM
     const stored_config_t defaults = { .mode = BYD_BLE_FIRST };
@@ -111,6 +123,8 @@ void byd_legacy_store_init(void)
         }
         uint8_t enabled;
         if (nvs_get_u8(nvs, PRECONNECT_KEY, &enabled) == ESP_OK && enabled <= 1) preconnect = enabled != 0;
+        uint8_t cmd;
+        if (nvs_get_u8(nvs, UNLOCK_CMD_KEY, &cmd) == ESP_OK && byd_unlock_command(cmd)) unlock_cmd = cmd;
         nvs_close(nvs);
     }
 }
@@ -126,6 +140,7 @@ void byd_legacy_get_config(byd_legacy_config_status_t *out)
     *out = (byd_legacy_config_status_t){
         .mode = config.mode, .has_seed = selftest_ok, .has_uid = has_uid(&config),
         .has_pwd = config.has_pwd, .car_addr_type = config.car_addr_type, .preconnect = preconnect,
+        .config_revision = legacy_config_revision,
     };
     const uint8_t *mac = config.car_mac;
     if (has_car(&config)) {
@@ -146,20 +161,77 @@ static esp_err_t save_config(const stored_config_t *next)
     err = nvs_set_blob(nvs, "config_v1", next, sizeof(*next));
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
-    if (err == ESP_OK) config = *next;
+    if (err == ESP_OK) {
+        config = *next;
+        ++legacy_config_revision;
+    }
+    return err;
+}
+
+esp_err_t byd_legacy_set_car_addr_type(uint8_t addr_type)
+{
+    if (addr_type > 1) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t err = in_use ? ESP_ERR_INVALID_STATE : ESP_OK;
+    if (err == ESP_OK && config.car_addr_type != addr_type) {
+        stored_config_t next = config;
+        next.car_addr_type = addr_type;
+        err = clear_gatt_locked();
+        if (err == ESP_OK) err = save_config(&next);
+        mbedtls_platform_zeroize(&next, sizeof(next));
+    }
+    xSemaphoreGive(mutex);
+    // Applying a profile must release the idle link even for an opcode-only change.
+    if (err == ESP_OK) byd_legacy_disconnect();
+    return err;
+}
+
+static esp_err_t save_u8(const char *key, uint8_t value)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("qcby_byd", NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(nvs, key, value);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
     return err;
 }
 
 static esp_err_t save_preconnect(bool enabled)
 {
     if (enabled == preconnect) return ESP_OK;
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open("qcby_byd", NVS_READWRITE, &nvs);
-    if (err != ESP_OK) return err;
-    err = nvs_set_u8(nvs, PRECONNECT_KEY, enabled);
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
+    esp_err_t err = save_u8(PRECONNECT_KEY, enabled);
     if (err == ESP_OK) preconnect = enabled;
+    return err;
+}
+
+uint8_t byd_legacy_unlock_cmd(void)
+{
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    uint8_t cmd = unlock_cmd;
+    xSemaphoreGive(mutex);
+    return cmd;
+}
+
+static esp_err_t save_unlock_cmd_locked(uint8_t cmd)
+{
+    if (!byd_unlock_command(cmd)) return ESP_ERR_INVALID_ARG;
+    if (cmd == unlock_cmd) return ESP_OK;
+    esp_err_t err = save_u8(UNLOCK_CMD_KEY, cmd);
+    if (err == ESP_OK) {
+        unlock_cmd = cmd;
+    } else if (save_u8(UNLOCK_CMD_KEY, unlock_cmd) != ESP_OK) {
+        // A failed NVS update may already have written the new entry.
+        ESP_LOGE("byd_legacy", "Could not restore previous unlock command");
+    }
+    return err;
+}
+
+esp_err_t byd_legacy_set_unlock_cmd(uint8_t cmd)
+{
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t err = save_unlock_cmd_locked(cmd);
+    xSemaphoreGive(mutex);
     return err;
 }
 
@@ -226,6 +298,7 @@ esp_err_t byd_legacy_update_config(char *body)
     }
     stored_config_t next = config;
     bool enabled = preconnect;
+    uint8_t cmd = unlock_cmd;
     esp_err_t err = ESP_OK;
     char *save = NULL;
     for (char *line = strtok_r(body, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
@@ -237,6 +310,13 @@ esp_err_t byd_legacy_update_config(char *body)
         *value++ = '\0';
         if (strcmp(line, "preconnect") == 0 && (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)) {
             enabled = value[0] == '1';
+        } else if (strcmp(line, "unlock_cmd") == 0) {
+            if (!strcmp(value, "05")) cmd = BYD_CMD_UNLOCK;
+            else if (!strcmp(value, "06")) cmd = BYD_CMD_UNLOCK_ALT;
+            else {
+                err = ESP_ERR_INVALID_ARG;
+                break;
+            }
         } else if (!apply_field(&next, line, value)) {
             err = ESP_ERR_INVALID_ARG;
             break;
@@ -260,6 +340,7 @@ esp_err_t byd_legacy_update_config(char *body)
         err = save_preconnect(enabled);
         if (err == ESP_OK && was_enabled && !enabled) byd_legacy_disconnect();
     }
+    if (err == ESP_OK) err = save_unlock_cmd_locked(cmd);
     mbedtls_platform_zeroize(&next, sizeof(next));
     xSemaphoreGive(mutex);
     return err;

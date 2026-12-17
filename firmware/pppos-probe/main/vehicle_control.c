@@ -37,12 +37,12 @@ static struct {
 typedef struct {
     const char *action;
     const char *label;
-    byd_command_t cmd;
+    bool unlock;
 } control_action_t;
 
 static const control_action_t actions[] = {
-    { "unlock", "解锁", BYD_CMD_UNLOCK },
-    { "lock", "锁车", BYD_CMD_LOCK },
+    { "unlock", "解锁", true },
+    { "lock", "锁车", false },
 };
 
 static const control_action_t *find_action(const char *action)
@@ -140,13 +140,14 @@ static void route(const vehicle_command_t *command)
         local_admin_control_update("ble_running", "", true);
         uint8_t reject_code = 0;
         const ble_auto_request_t *automatic = command->automatic.presence_session ? &command->automatic : NULL;
-        bool sequence = automatic && action->cmd == BYD_CMD_LOCK &&
+        uint8_t cmd = action->unlock ? byd_legacy_unlock_cmd() : BYD_CMD_LOCK;
+        bool sequence = automatic && cmd == BYD_CMD_LOCK &&
                         (automatic->power_cmd || automatic->window_cmd);
         byd_ble_result_t result = sequence ?
             byd_ble_auto_lock(family, automatic, &reason, &reject_code) :
             family == BYD_KEY_DK ?
-            byd_ble_dk_execute(action->cmd, automatic, command->action, &reason, &reject_code) :
-            byd_legacy_execute(action->cmd, automatic, command->action, &reason, &reject_code);
+            byd_ble_dk_execute(cmd, automatic, command->action, &reason, &reject_code) :
+            byd_legacy_execute(cmd, automatic, command->action, &reason, &reject_code);
         switch (result) {
         case BLE_CTRL_OK:
             // sequence_step already persisted the primary lock receipt.

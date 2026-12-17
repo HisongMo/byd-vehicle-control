@@ -9,6 +9,7 @@
 typedef struct {
     byd_legacy_mode_t mode;
     bool ready, has_seed, has_uid, has_pwd, preconnect;
+    uint32_t config_revision;
     uint8_t car_addr_type;
     char car_mac[18];
 } byd_legacy_config_status_t;
@@ -26,6 +27,10 @@ typedef struct {
 } byd_legacy_gatt_t;
 
 void byd_legacy_store_init(void);
+uint8_t byd_legacy_unlock_cmd(void);
+esp_err_t byd_legacy_set_unlock_cmd(uint8_t cmd);
+esp_err_t byd_legacy_set_car_addr_type(uint8_t addr_type);
+esp_err_t byd_legacy_clear_gatt(void);
 const char *byd_legacy_mode_name(byd_legacy_mode_t mode);
 void byd_legacy_get_config(byd_legacy_config_status_t *out);
 esp_err_t byd_legacy_update_config(char *body);

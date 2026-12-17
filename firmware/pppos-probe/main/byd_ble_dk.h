@@ -4,12 +4,6 @@
 #include "byd_legacy_table.h"
 #include "cJSON.h"
 
-typedef enum {
-    BYD_KEY_AUTO,
-    BYD_KEY_LEGACY,
-    BYD_KEY_DK,
-} byd_key_family_t;
-
 typedef struct {
     uint64_t expire_time_ms;
     uint8_t version, configured, car_mac[6], car_addr_type, dk_len, dk_bytes[64];
@@ -26,11 +20,13 @@ typedef struct {
 
 void byd_ble_dk_init(void);
 byd_key_family_t byd_key_active(const byd_legacy_config_status_t *legacy);
+byd_key_family_t byd_key_selection(void);
 const char *byd_key_family_name(byd_key_family_t family);
 byd_legacy_mode_t byd_key_control_mode(byd_key_family_t family, byd_legacy_mode_t legacy_mode);
 esp_err_t byd_key_select(byd_key_family_t family);
 bool byd_ble_dk_open_key(byd_dk_key_t *out);
 esp_err_t byd_ble_dk_save(const cJSON *body);
+esp_err_t byd_ble_dk_set_car_addr_type(uint8_t addr_type);
 esp_err_t byd_ble_dk_clear(void);
 cJSON *byd_ble_dk_status(byd_key_family_t family);
 struct ble_hs_adv_fields;
