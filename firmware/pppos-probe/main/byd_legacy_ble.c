@@ -1290,6 +1290,7 @@ static byd_ble_result_t run_legacy(sequence_t *seq, uint8_t cmd, const ble_auto_
     const uint8_t *probe_type = seq ? seq->probe_type : NULL;
     bool manual_probe = seq && !automatic && (probe_type || byd_extra_command(cmd));
     if (!byd_unlock_command(cmd) && cmd != BYD_CMD_LOCK && !byd_extra_command(cmd)) {
+        result = BLE_CTRL_CANCELLED;
         attempt.reason = "invalid_action";
         goto finish;
     }
@@ -1406,6 +1407,7 @@ byd_ble_result_t byd_legacy_execute(uint8_t cmd, const ble_auto_request_t *autom
 static const char *step_label(byd_command_t cmd)
 {
     switch (cmd) {
+    case BYD_CMD_AC_ON: return "开空调";
     case BYD_CMD_POWER_OFF_ALT:
     case BYD_CMD_POWER_OFF: return "熄火";
     case BYD_CMD_LOCK: return "锁车";
@@ -1519,12 +1521,11 @@ byd_ble_result_t byd_ble_probe(byd_key_family_t family, byd_command_t cmd, const
     return execute_plan(family, NULL, cmd, reason, status);
 }
 
-byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_type, byd_command_t cmd,
+byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_type,
                                       const char **reason, uint8_t *status)
 {
     *status = 0;
-    if (car_addr_type > 1 || (unsigned)cmd > UINT8_MAX || !byd_unlock_command(cmd) ||
-            (family != BYD_KEY_LEGACY && family != BYD_KEY_DK)) {
+    if (car_addr_type > 1 || (family != BYD_KEY_LEGACY && family != BYD_KEY_DK)) {
         *reason = "invalid_action";
         return BLE_CTRL_CANCELLED;
     }
@@ -1541,10 +1542,10 @@ byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_
         *reason = "ble_disconnect_timeout";
     } else if (family == BYD_KEY_DK) {
         byd_dk_result_t out;
-        result = run_dk(&seq, cmd, NULL, "unlock", &out, status);
+        result = run_dk(&seq, BYD_CMD_UNLOCK, NULL, "unlock", &out, status);
         *reason = out.message;
     } else {
-        result = run_legacy(&seq, cmd, NULL, "unlock", reason, status);
+        result = run_legacy(&seq, BYD_CMD_UNLOCK, NULL, "unlock", reason, status);
     }
     // seq.keep is false, so both executors close before releasing ownership.
     uint32_t presence = atomic_load(&observed_presence);
@@ -1557,9 +1558,9 @@ byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_
     } else {
         snprintf(detail, sizeof(detail), "%s", *reason);
     }
-    event_log_add("ctrl", result == BLE_CTRL_OK ? 'I' : 'W', "自动测试 %s %s+%s(%02X) %s %lldms",
-                  byd_key_family_name(family), car_addr_type ? "随机" : "公开",
-                  cmd == BYD_CMD_UNLOCK ? "主解锁" : "备解锁", cmd, detail, (long long)(now_ms() - started));
+    event_log_add("ctrl", result == BLE_CTRL_OK ? 'I' : 'W', "自动测试 %s %s %s %lldms",
+                  byd_key_family_name(family), car_addr_type ? "随机" : "公开", detail,
+                  (long long)(now_ms() - started));
     return result;
 }
 

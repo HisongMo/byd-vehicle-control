@@ -420,8 +420,6 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddBoolToObject(control_json, "pending", state.command_pending);
     xSemaphoreGive(state_mutex);
     cJSON_AddItemToObject(root, "control", control_json);
-    const char *unlock_cmd = byd_legacy_unlock_cmd() == BYD_CMD_UNLOCK_ALT ? "06" : "05";
-    cJSON_AddStringToObject(control_json, "unlockCmd", unlock_cmd);
 
     cJSON_AddBoolToObject(ble_json, "ready", ble.ready);
     cJSON_AddBoolToObject(ble_json, "scanning", ble.scanning);
@@ -458,7 +456,6 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddItemToObject(root, "ble", ble_json);
 
     cJSON_AddStringToObject(legacy_json, "mode", byd_legacy_mode_name(legacy.mode));
-    cJSON_AddStringToObject(legacy_json, "unlockCmd", unlock_cmd);
     cJSON_AddBoolToObject(legacy_json, "ready", legacy.ready);
     cJSON_AddNumberToObject(legacy_json, "configRevision", legacy.config_revision);
     cJSON_AddBoolToObject(legacy_json, "preconnect", legacy.preconnect);
@@ -699,44 +696,33 @@ static bool json_int(const cJSON *obj, const char *key, int *out)
     return true;
 }
 
-static uint8_t unlock_code(const cJSON *item)
-{
-    if (cJSON_IsNumber(item)) {
-        if (item->valuedouble == BYD_CMD_UNLOCK) return BYD_CMD_UNLOCK;
-        if (item->valuedouble == BYD_CMD_UNLOCK_ALT) return BYD_CMD_UNLOCK_ALT;
-    } else if (cJSON_IsString(item)) {
-        if (!strcmp(item->valuestring, "05")) return BYD_CMD_UNLOCK;
-        if (!strcmp(item->valuestring, "06")) return BYD_CMD_UNLOCK_ALT;
-    }
-    return 0;
-}
-
 static const char *const invalid_unlock_profile =
-    "钥匙类型须为 legacy 或 dk，地址类型须为 0 或 1，解锁指令须为 05 或 06。";
+    "钥匙类型须为 legacy 或 dk，地址类型须为 0 或 1，解锁指令仅支持 05。";
 
-static uint8_t read_unlock_profile(httpd_req_t *req, const char *field, uint8_t *addr_type,
-                                   byd_key_family_t *family)
+static bool read_unlock_profile(httpd_req_t *req, const char *field, uint8_t *addr_type,
+                                byd_key_family_t *family)
 {
     char body[128];
     size_t len;
     if (local_http_recv_body(req, body, sizeof(body), &len) != ESP_OK ||
-            len != strlen(body) || strstr(body, "\\u0000")) return 0;
+            len != strlen(body) || strstr(body, "\\u0000")) return false;
     cJSON *root = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "keyFamily");
     const char *name = cJSON_GetStringValue(item);
     *family = BYD_KEY_AUTO;
     if (name && !strcmp(name, "legacy")) *family = BYD_KEY_LEGACY;
     if (name && !strcmp(name, "dk")) *family = BYD_KEY_DK;
+    // Older clients pass an opcode. Validate it, but never use it to select a command.
+    const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, field);
     int addr;
-    uint8_t cmd = 0;
-    if (cJSON_IsObject(root) && cJSON_GetArraySize(root) == (item ? 3 : 2) &&
-            (!item || *family != BYD_KEY_AUTO) &&
-            json_int(root, "addrType", &addr) && (addr == 0 || addr == 1)) {
-        *addr_type = addr;
-        cmd = unlock_code(cJSON_GetObjectItemCaseSensitive(root, field));
-    }
+    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 1 + (item != NULL) + (cmd != NULL) &&
+                 (!item || *family != BYD_KEY_AUTO) &&
+                 json_int(root, "addrType", &addr) && (addr == 0 || addr == 1) &&
+                 (!cmd || (cJSON_IsNumber(cmd) && cmd->valuedouble == BYD_CMD_UNLOCK) ||
+                  (cJSON_IsString(cmd) && !strcmp(cmd->valuestring, "05")));
+    if (valid) *addr_type = addr;
     cJSON_Delete(root);
-    return cmd;
+    return valid;
 }
 
 // Call with the vehicle operation held. byd_key_active only selects a configured DK.
@@ -750,18 +736,16 @@ static byd_key_family_t ready_key_family(void)
 
 // Resolve the optional family under VEHICLE_OP_CONTROL. Explicit probes are
 // independent of the selected key and of the normal Legacy control policy.
-static const char *resolve_unlock_family(byd_key_family_t *family, uint8_t *current_addr)
+static const char *resolve_unlock_family(byd_key_family_t *family)
 {
     if (*family == BYD_KEY_AUTO) *family = ready_key_family();
     if (*family == BYD_KEY_LEGACY) {
         byd_legacy_config_status_t legacy;
         byd_legacy_get_config(&legacy);
         if (!legacy.ready) return "老钥匙未就绪，请检查车机 MAC、手机号和蓝牙密码。";
-        if (current_addr) *current_addr = legacy.car_addr_type;
     } else if (*family == BYD_KEY_DK) {
         byd_dk_key_t dk;
         bool configured = byd_ble_dk_open_key(&dk);
-        if (current_addr) *current_addr = dk.car_addr_type;
         mbedtls_platform_zeroize(&dk, sizeof(dk));
         if (!configured) return "新钥匙（DK）未就绪，请先在设置中配置新钥匙。";
     } else {
@@ -873,7 +857,7 @@ static void probe_worker(void *arg)
     const char *reason;
     uint8_t status_byte = 0;
     byd_ble_result_t result = unlock ?
-        byd_ble_probe_unlock(job.family, job.addr_type, job.cmd, &reason, &status_byte) :
+        byd_ble_probe_unlock(job.family, job.addr_type, &reason, &status_byte) :
         byd_ble_probe(job.family, job.cmd, &reason, &status_byte);
     int64_t elapsed = (esp_timer_get_time() - start) / 1000;
     vehicle_operation_release(VEHICLE_OP_CONTROL);
@@ -884,7 +868,8 @@ static void probe_worker(void *arg)
         cJSON_AddBoolToObject(json, "ok", result == BLE_CTRL_OK);
         cJSON_AddStringToObject(json, "keyFamily", byd_key_family_name(job.family));
         if (unlock) cJSON_AddNumberToObject(json, "addrType", job.addr_type);
-        else cJSON_AddStringToObject(json, "action", byd_power_command(job.cmd) ? "power_off" : "close_windows");
+        else cJSON_AddStringToObject(json, "action", job.cmd == BYD_CMD_AC_ON ? "ac_on" :
+                                     byd_power_command(job.cmd) ? "power_off" : "close_windows");
         cJSON_AddStringToObject(json, "cmdHex", hex);
         if (result == BLE_CTRL_OK || result == BLE_CTRL_REJECTED) cJSON_AddNumberToObject(json, "status", status_byte);
         else cJSON_AddNullToObject(json, "status");
@@ -902,7 +887,7 @@ static esp_err_t start_probe(httpd_req_t *req, uint8_t cmd, uint8_t addr_type, b
         return local_http_error(req, "409 Conflict", "Vehicle operation busy", false);
     }
     if (byd_unlock_command(cmd)) {
-        const char *error = resolve_unlock_family(&family, NULL);
+        const char *error = resolve_unlock_family(&family);
         if (error) {
             vehicle_operation_release(VEHICLE_OP_CONTROL);
             return local_http_error(req, "400 Bad Request", error, false);
@@ -933,9 +918,10 @@ static esp_err_t ble_test_unlock(httpd_req_t *req)
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
     uint8_t addr_type;
     byd_key_family_t family;
-    uint8_t cmd = read_unlock_profile(req, "cmd", &addr_type, &family);
-    if (!cmd) return local_http_error(req, "400 Bad Request", invalid_unlock_profile, true);
-    return start_probe(req, cmd, addr_type, family);
+    if (!read_unlock_profile(req, "cmd", &addr_type, &family)) {
+        return local_http_error(req, "400 Bad Request", invalid_unlock_profile, true);
+    }
+    return start_probe(req, BYD_CMD_UNLOCK, addr_type, family);
 }
 
 static esp_err_t ble_test_extra(httpd_req_t *req)
@@ -950,7 +936,12 @@ static esp_err_t ble_test_extra(httpd_req_t *req)
     const char *action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "action"));
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "cmd");
     uint8_t cmd = 0;
-    if (action && !strcmp(action, "ac_off")) {
+    if (action && !strcmp(action, "ac_on")) {
+        bool ok = !item ||
+                  (cJSON_IsNumber(item) && item->valuedouble == BYD_CMD_AC_ON) ||
+                  (cJSON_IsString(item) && (!strcmp(item->valuestring, "03") || !strcmp(item->valuestring, "0x03") || !strcmp(item->valuestring, "0X03")));
+        if (ok) cmd = BYD_CMD_AC_ON;
+    } else if (action && !strcmp(action, "ac_off")) {
         if (!item || power_code(item) == BYD_CMD_POWER_OFF) cmd = BYD_CMD_POWER_OFF;
     } else if (action && (!strcmp(action, "power_off") || !strcmp(action, "close_windows"))) {
         bool power = !strcmp(action, "power_off");
@@ -1073,36 +1064,30 @@ static esp_err_t set_unlock_address(byd_key_family_t family, uint8_t addr_type)
 static esp_err_t apply_unlock_profile(httpd_req_t *req)
 {
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
-    uint8_t addr_type, previous_addr;
+    uint8_t addr_type;
     byd_key_family_t family;
-    uint8_t cmd = read_unlock_profile(req, "unlockCmd", &addr_type, &family);
-    if (!cmd) return local_http_error(req, "400 Bad Request", invalid_unlock_profile, true);
+    if (!read_unlock_profile(req, "unlockCmd", &addr_type, &family)) {
+        return local_http_error(req, "400 Bad Request", invalid_unlock_profile, true);
+    }
     if (vehicle_operation_try_acquire(VEHICLE_OP_CONTROL) != VEHICLE_OP_IDLE) {
         return local_http_error(req, "409 Conflict", "设备正忙，请稍后重试。", false);
     }
-    const char *error = resolve_unlock_family(&family, &previous_addr);
+    const char *error = resolve_unlock_family(&family);
     if (error || !byd_legacy_begin_settings()) {
         vehicle_operation_release(VEHICLE_OP_CONTROL);
         return error ? local_http_error(req, "400 Bad Request", error, false) :
                        local_http_error(req, "409 Conflict", "设备正忙，请稍后重试。", false);
     }
-    // Each setter updates RAM only after committing its own NVS record. Undo
-    // earlier writes in reverse order if a later record cannot be saved.
+    // Restore the exact selection (including AUTO) if the address cannot be saved.
     byd_key_family_t previous_family = byd_key_selection();
     esp_err_t err = byd_key_select(family);
     if (err == ESP_OK) {
         err = set_unlock_address(family, addr_type);
-        if (err == ESP_OK) {
-            err = byd_legacy_set_unlock_cmd(cmd);
-            if (err != ESP_OK && previous_addr != addr_type && set_unlock_address(family, previous_addr) != ESP_OK) {
-                event_log_add("ctrl", 'E', "无法恢复原车机地址类型");
-            }
-        }
         if (err != ESP_OK && previous_family != family && byd_key_select(previous_family) != ESP_OK) {
             event_log_add("ctrl", 'E', "无法恢复原钥匙类型");
         }
     }
-    // Address setters request disconnect even for an opcode-only change.
+    // Both address setters disconnect the idle link on success.
     byd_legacy_end_settings();
     vehicle_operation_release(VEHICLE_OP_CONTROL);
     if (err != ESP_OK) return local_http_error(req, "500 Internal Server Error", "保存失败，请核对当前配置。", false);
@@ -1111,7 +1096,6 @@ static esp_err_t apply_unlock_profile(httpd_req_t *req)
         cJSON_AddBoolToObject(json, "ok", true);
         cJSON_AddStringToObject(json, "keyFamily", byd_key_family_name(family));
         cJSON_AddNumberToObject(json, "carAddrType", addr_type);
-        cJSON_AddStringToObject(json, "unlockCmd", cmd == BYD_CMD_UNLOCK_ALT ? "06" : "05");
     }
     return local_http_json(req, json);
 }
@@ -1207,9 +1191,7 @@ static esp_err_t dk_settings_post(httpd_req_t *req)
         json = cJSON_ParseWithLengthOpts(body, len + 1, NULL, true);
     }
     if (err == ESP_OK) {
-        const cJSON *unlock = cJSON_GetObjectItemCaseSensitive(json, "unlockCmd");
-        uint8_t cmd = unlock_code(unlock);
-        if (!cJSON_IsObject(json) || (!select && unlock && !cmd)) err = ESP_ERR_INVALID_ARG;
+        if (!cJSON_IsObject(json)) err = ESP_ERR_INVALID_ARG;
         else if (!begin_legacy_settings()) err = ESP_ERR_INVALID_STATE;
         else {
             if (select) {
@@ -1224,7 +1206,6 @@ static esp_err_t dk_settings_post(httpd_req_t *req)
                 } else err = ESP_ERR_INVALID_ARG;
             } else {
                 err = byd_ble_dk_save(json);
-                if (err == ESP_OK && unlock) err = byd_legacy_set_unlock_cmd(cmd);
             }
             end_legacy_settings();
         }

@@ -75,7 +75,6 @@
     .unlock-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center;border-top:1px solid var(--line);padding:10px 0}
     .unlock-list li:last-child{padding-bottom:0}
     .unlock-family{font-weight:650;color:var(--accent);white-space:nowrap}
-    .unlock-command{white-space:nowrap}
     .unlock-list .pill{justify-self:end}
     .unlock-list .label{grid-column:1;grid-row:2;overflow-wrap:anywhere}
     .unlock-list .label:empty{display:none}
@@ -84,7 +83,7 @@
       .unlock-list button[hidden]+.label{grid-column:1/-1}
     }
     @media(min-width:620px){
-      .unlock-list li{grid-template-columns:215px 85px minmax(0,1fr) 78px}
+      .unlock-list li{grid-template-columns:125px 85px minmax(0,1fr) 78px}
       .unlock-list .pill{justify-self:start}
       .unlock-list .label{grid-column:3;grid-row:1}
       .unlock-list button{grid-column:4;grid-row:1}
@@ -399,6 +398,7 @@
           <div class="actions">
             <button type="button" class="secondary sm" data-probe="08">测蓝牙熄火 (0x08)</button>
             <button type="button" class="secondary sm" data-probe="0C">测蓝牙关窗 (0x0C)</button>
+            <button type="button" class="secondary sm" data-probe="03">测蓝牙开空调 (0x03)</button>
             <button type="button" class="secondary sm" data-probe="09">测熄火备选 (0x09)</button>
             <button type="button" class="secondary sm" data-probe="0B">测关窗备选 (0x0B)</button>
           </div>
@@ -429,11 +429,6 @@
               <p class="label" style="margin-top:4px">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
             </div>
           </div>
-          <label class="field-label" for="legacy-unlock-cmd">解锁指令码</label>
-          <select id="legacy-unlock-cmd">
-            <option value="05">主解锁（0x05 · 推荐默认）</option>
-            <option value="06">备解锁（0x06）</option>
-          </select>
           <label class="field-label" for="legacy-mac">车机 MAC</label>
           <input id="legacy-mac" maxlength="17" spellcheck="false">
           <div class="grid-2">
@@ -484,13 +479,6 @@
                 <option value="1">随机（Random · 仅连不上时切）</option>
               </select>
               <p class="label" style="margin-top:4px">绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。</p>
-            </div>
-            <div>
-              <label class="field-label" for="dk-unlock-cmd">解锁指令码</label>
-              <select id="dk-unlock-cmd">
-                <option value="05">主解锁（0x05 · 推荐默认）</option>
-                <option value="06">备解锁（0x06）</option>
-              </select>
             </div>
             <div>
               <label class="field-label" for="dk-slot">钥匙槽位（keySlot）</label>
@@ -804,7 +792,6 @@
     let dkConfigured = false;
     let legacyConfigured = false;
     let lastDkConfigKey = '';
-    let savedUnlockCmd = '';
     let unlockKey = '';
     let unlockRows = [];
     let unlockReady = false;
@@ -947,15 +934,10 @@
       const dk = data.dk || {};
       renderDk(dk, legacy, data.activeKey || data.keyFamily);
       const key = activeKey === 'dk' ? dk : legacy;
-      const cmd = control.unlockCmd || key.unlockCmd || '05';
-      renderUnlockPlan(legacy, dk, cmd);
+      renderUnlockPlan(legacy, dk);
       unlockReady = unlockRows.length > 0 && !control.pending;
-      if (savedUnlockCmd !== cmd) {
-        savedUnlockCmd = cmd;
-        byId('legacy-unlock-cmd').value = byId('dk-unlock-cmd').value = cmd;
-      }
       byId('unlock-current').textContent = activeKey !== 'none' && key.ready ?
-        '当前配置：' + unlockLabel(activeKey, key.carAddrType, cmd) : '当前配置：尚未启用可用的车机钥匙。';
+        '当前配置：' + unlockLabel(activeKey, key.carAddrType) : '当前配置：尚未启用可用的车机钥匙。';
       if (activeKey === 'dk') byId('control-policy').textContent = has4g ? legacyModes.ble_first : legacyModes.ble_only;
       const cloudReady = has4g && data.network === 'online' && configured && data.result !== 'auth_rejected';
       const bleReady = activeKey === 'dk' ? dk.ready : legacy.ready && legacy.mode !== 'cloud_only';
@@ -1480,22 +1462,18 @@
     byId('unlock').addEventListener('click', () => submitControl('unlock'));
     byId('lock').addEventListener('click', () => submitControl('lock'));
 
-    function unlockLabel(keyFamily, addrType, cmd) {
+    function unlockLabel(keyFamily, addrType) {
       return (keyFamily === 'dk' ? '新钥匙 (DK)' : '老钥匙 (Legacy)') +
-        (addrType === 1 ? ' + 随机 (Random)' : ' + 公开 (Public)') +
-        (cmd === '06' ? ' + 备解锁 (0x06)' : ' + 主解锁 (0x05)');
+        (addrType === 1 ? ' + 随机 (Random)' : ' + 公开 (Public)');
     }
 
-    function createUnlockRow(keyFamily, addrType, cmd) {
+    function createUnlockRow(keyFamily, addrType) {
       const item = document.createElement('li');
       const name = document.createElement('span');
       const family = document.createElement('span');
       family.className = 'unlock-family';
       family.textContent = keyFamily === 'dk' ? '新钥匙' : '老钥匙';
-      const command = document.createElement('span');
-      command.className = 'unlock-command';
-      command.textContent = cmd === '06' ? '备解锁 0x06' : '主解锁 0x05';
-      name.append(family, addrType === 1 ? ' + 随机 + ' : ' + 公开 + ', command);
+      name.append(family, addrType === 1 ? ' + 随机' : ' + 公开');
       const badge = document.createElement('span');
       badge.className = 'pill';
       badge.dataset.tone = 'muted';
@@ -1506,24 +1484,24 @@
       apply.type = 'button';
       apply.className = 'sm secondary';
       apply.textContent = '一键应用';
-      apply.setAttribute('aria-label', '一键应用 ' + unlockLabel(keyFamily, addrType, cmd));
+      apply.setAttribute('aria-label', '一键应用 ' + unlockLabel(keyFamily, addrType));
       apply.hidden = apply.disabled = true;
-      const row = { keyFamily, addrType, cmd, badge, apply, detail, ok: false };
+      const row = { keyFamily, addrType, badge, apply, detail, ok: false };
       apply.addEventListener('click', () => applyUnlock(row));
       item.append(name, badge, apply, detail);
       byId('unlock-list').append(item);
       return row;
     }
 
-    function renderUnlockPlan(legacy, dk, cmd) {
+    function renderUnlockPlan(legacy, dk) {
       const legacyReady = Boolean(legacy.ready);
       const dkReady = Boolean(dk.ready);
       // Include both keys, even when inactive. Revisions also catch credential
       // replacement at the same MAC without exposing the credentials.
-      const key = JSON.stringify([activeKey, cmd, legacyReady, legacy.configRevision, legacy.carMac,
-        legacy.carAddrType, legacy.hasUid, legacy.hasPwd, legacy.mode, legacy.preconnect, legacy.unlockCmd,
+      const key = JSON.stringify([activeKey, legacyReady, legacy.configRevision, legacy.carMac,
+        legacy.carAddrType, legacy.hasUid, legacy.hasPwd, legacy.mode, legacy.preconnect,
         dkReady, dk.configured, dk.configRevision, dk.carMac, dk.carAddrType, dk.keySlot,
-        dk.dkLen, dk.protocol, dk.expireTime, dk.unlockCmd]);
+        dk.dkLen, dk.protocol, dk.expireTime]);
       if (key === unlockKey) return;
       if (unlockKey) {
         unlockFeedback.textContent = completedUnlockKey ? '钥匙配置已变更，请重新测试。' : '';
@@ -1536,18 +1514,16 @@
       if (legacyReady) families.push('legacy');
       if (dkReady) families.push('dk');
       for (const family of families) {
-        for (const addrType of [0, 1]) {
-          for (const code of ['05', '06']) unlockRows.push(createUnlockRow(family, addrType, code));
-        }
+        for (const addrType of [0, 1]) unlockRows.push(createUnlockRow(family, addrType));
       }
       const total = unlockRows.length;
       byId('unlock-count').textContent = '0 / ' + total;
       byId('unlock-count').dataset.tone = 'muted';
       byId('unlock-start').textContent = total ? '开始自动测试（' + total + ' 组）' : '开始自动测试';
       const warning = '会实际向车机发送解锁指令，请人在车旁使用';
-      const hint = legacyReady && dkReady ? '老钥匙与新钥匙均已就绪，将依次实测全部 8 组组合（' + warning + '）。' :
-        legacyReady ? '当前仅老钥匙就绪，将测试老钥匙 4 组（新钥匙未配置，自动跳过）。' + warning + '。' :
-        dkReady ? '当前仅新钥匙（DK）就绪，将测试新钥匙 4 组（老钥匙未配置，自动跳过）。' + warning + '。' :
+      const hint = legacyReady && dkReady ? '老钥匙与新钥匙均已就绪，将依次实测全部 ' + total + ' 组组合（' + warning + '）。' :
+        legacyReady ? '当前仅老钥匙就绪，将测试老钥匙 ' + total + ' 组（新钥匙未配置，自动跳过）。' + warning + '。' :
+        dkReady ? '当前仅新钥匙（DK）就绪，将测试新钥匙 ' + total + ' 组（老钥匙未配置，自动跳过）。' + warning + '。' :
         '请先在设置中配置至少一套可用的老钥匙或新钥匙（DK）。';
       byId('unlock-notice').textContent = hint + (total ? '测试期间不修改配置，全部测完后可手动点「一键应用」。' : '');
     }
@@ -1578,12 +1554,11 @@
       let message;
       try {
         const r = await postUnlock('/api/ble/apply-unlock-profile',
-          { keyFamily: row.keyFamily, addrType: row.addrType, unlockCmd: row.cmd });
-        if (r.ok && r.keyFamily === row.keyFamily && r.carAddrType === row.addrType && r.unlockCmd === row.cmd) {
+          { keyFamily: row.keyFamily, addrType: row.addrType });
+        if (r.ok && r.keyFamily === row.keyFamily && r.carAddrType === row.addrType) {
           renderActiveKey(r.keyFamily);
           byId(r.keyFamily + '-addr-type').value = String(r.carAddrType);
-          savedUnlockCmd = byId('legacy-unlock-cmd').value = byId('dk-unlock-cmd').value = r.unlockCmd;
-          const label = unlockLabel(r.keyFamily, r.carAddrType, r.unlockCmd);
+          const label = unlockLabel(r.keyFamily, r.carAddrType);
           byId('unlock-current').textContent = '当前配置：' + label;
           message = '已应用：' + label;
         } else {
@@ -1606,10 +1581,10 @@
       let elapsedMs;
       try {
         const r = await postUnlock('/api/ble/test-unlock',
-          { keyFamily: row.keyFamily, addrType: row.addrType, cmd: row.cmd });
+          { keyFamily: row.keyFamily, addrType: row.addrType });
         if (r.error) {
           row.detail.textContent = r.error;
-        } else if (r.keyFamily !== row.keyFamily || r.addrType !== row.addrType || r.cmdHex !== row.cmd) {
+        } else if (r.keyFamily !== row.keyFamily || r.addrType !== row.addrType || r.cmdHex !== '05') {
           row.detail.textContent = '回执与测试组合不符，请核对当前钥匙。';
         } else {
           row.ok = r.ok === true && r.status === 1;
@@ -1656,7 +1631,7 @@
       try {
         for (const row of plan) {
           if (stopUnlockTest || plan !== unlockRows) break;
-          unlockFeedback.textContent = '正在测试第 ' + (done + 1) + ' 组 · ' + unlockLabel(row.keyFamily, row.addrType, row.cmd);
+          unlockFeedback.textContent = '正在测试第 ' + (done + 1) + ' 组 · ' + unlockLabel(row.keyFamily, row.addrType);
           await testUnlockRow(row);
           if (plan !== unlockRows) break;
           count.textContent = ++done + ' / ' + plan.length;
@@ -1694,7 +1669,7 @@
       try {
         const response = await fetch('/api/ble/test-extra', {
           method: 'POST', headers: { 'X-QCBY-Local': '1', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: cmd === '08' || cmd === '09' ? 'power_off' : 'close_windows', cmd }),
+          body: JSON.stringify({ action: cmd === '03' ? 'ac_on' : (cmd === '08' || cmd === '09' ? 'power_off' : 'close_windows'), cmd }),
           signal: AbortSignal.timeout(35000)
         });
         const r = await response.json();
@@ -1756,8 +1731,7 @@
         return;
       }
       if (await sendDk('/api/dk/config', {
-        carMac, carAddrType: Number(byId('dk-addr-type').value), keySlot: byId('dk-slot').valueAsNumber, dk,
-        unlockCmd: byId('dk-unlock-cmd').value
+        carMac, carAddrType: Number(byId('dk-addr-type').value), keySlot: byId('dk-slot').valueAsNumber, dk
       }, '新钥匙已保存并启用。')) secret.value = '';
     });
     byId('dk-clear').addEventListener('click', async () => {
@@ -1809,7 +1783,6 @@
       }
       const fields = ['mode=' + byId('legacy-mode').value, 'car_addr_type=' + byId('legacy-addr-type').value];
       fields.push('preconnect=' + (byId('legacy-preconnect').checked ? '1' : '0'));
-      fields.push('unlock_cmd=' + byId('legacy-unlock-cmd').value);
       if (mac) fields.push('car_mac=' + mac);
       if (uid) fields.push('uid11=' + uid);
       if (pwd) fields.push('pwd14=' + pwd);

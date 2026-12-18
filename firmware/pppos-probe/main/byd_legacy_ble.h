@@ -26,8 +26,8 @@ typedef enum {
 } byd_ble_result_t;
 
 typedef enum {
+    BYD_CMD_AC_ON = 0x03,
     BYD_CMD_UNLOCK = 0x05,
-    BYD_CMD_UNLOCK_ALT = 0x06,
     BYD_CMD_LOCK = 0x07,
     BYD_CMD_POWER_OFF = 0x08,
     BYD_CMD_POWER_OFF_ALT = 0x09,
@@ -37,7 +37,7 @@ typedef enum {
 
 static inline bool byd_unlock_command(uint8_t cmd)
 {
-    return cmd == BYD_CMD_UNLOCK || cmd == BYD_CMD_UNLOCK_ALT;
+    return cmd == BYD_CMD_UNLOCK;
 }
 
 static inline bool byd_power_command(uint8_t cmd)
@@ -47,7 +47,8 @@ static inline bool byd_power_command(uint8_t cmd)
 
 static inline bool byd_extra_command(uint8_t cmd)
 {
-    return byd_power_command(cmd) || cmd == BYD_CMD_CLOSE_WINDOWS || cmd == BYD_CMD_CLOSE_WINDOWS_ALT;
+    return cmd == BYD_CMD_AC_ON || byd_power_command(cmd) ||
+           cmd == BYD_CMD_CLOSE_WINDOWS || cmd == BYD_CMD_CLOSE_WINDOWS_ALT;
 }
 
 typedef struct {
@@ -78,7 +79,7 @@ bool byd_legacy_begin_settings(void);
 void byd_legacy_end_settings(void);
 void byd_legacy_get_progress(byd_legacy_progress_t *out);
 void byd_legacy_note_channel(const char *channel);
-byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_type, byd_command_t cmd,
+byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_type,
                                       const char **reason, uint8_t *status);
 byd_ble_result_t byd_legacy_execute(uint8_t cmd, const ble_auto_request_t *automatic, const char *action,
                                     const char **reason, uint8_t *reject_code);

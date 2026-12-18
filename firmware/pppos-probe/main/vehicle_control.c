@@ -140,7 +140,7 @@ static void route(const vehicle_command_t *command)
         local_admin_control_update("ble_running", "", true);
         uint8_t reject_code = 0;
         const ble_auto_request_t *automatic = command->automatic.presence_session ? &command->automatic : NULL;
-        uint8_t cmd = action->unlock ? byd_legacy_unlock_cmd() : BYD_CMD_LOCK;
+        const uint8_t cmd = action->unlock ? BYD_CMD_UNLOCK : BYD_CMD_LOCK;
         bool sequence = automatic && cmd == BYD_CMD_LOCK &&
                         (automatic->power_cmd || automatic->window_cmd);
         byd_ble_result_t result = sequence ?

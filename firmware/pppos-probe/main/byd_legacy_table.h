@@ -27,8 +27,6 @@ typedef struct {
 } byd_legacy_gatt_t;
 
 void byd_legacy_store_init(void);
-uint8_t byd_legacy_unlock_cmd(void);
-esp_err_t byd_legacy_set_unlock_cmd(uint8_t cmd);
 esp_err_t byd_legacy_set_car_addr_type(uint8_t addr_type);
 esp_err_t byd_legacy_clear_gatt(void);
 const char *byd_legacy_mode_name(byd_legacy_mode_t mode);

@@ -92,16 +92,26 @@ byd_legacy_mode_t byd_key_control_mode(byd_key_family_t family, byd_legacy_mode_
 #endif
 }
 
-static esp_err_t save_mode(byd_key_family_t selected)
+static esp_err_t write_mode(byd_key_family_t selected)
 {
-    if (mode == selected) return ESP_OK;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(namespace, NVS_READWRITE, &nvs);
     if (err != ESP_OK) return err;
     err = nvs_set_u8(nvs, mode_record, selected);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
-    if (err == ESP_OK) mode = selected;
+    return err;
+}
+
+static esp_err_t save_mode(byd_key_family_t selected)
+{
+    if (mode == selected) return ESP_OK;
+    esp_err_t err = write_mode(selected);
+    if (err == ESP_OK) {
+        mode = selected;
+    } else if (write_mode(mode) != ESP_OK) {
+        event_log_add("ctrl", 'E', "无法恢复原钥匙类型");
+    }
     return err;
 }
 
@@ -212,6 +222,8 @@ esp_err_t byd_ble_dk_set_car_addr_type(uint8_t addr_type)
         if (err == ESP_OK) {
             config.car_addr_type = addr_type;
             ++dk_config_revision;
+        } else if (save_config(&config) != ESP_OK) {
+            event_log_add("ctrl", 'E', "无法恢复原车机地址类型");
         }
         mbedtls_platform_zeroize(&next, sizeof(next));
     }
@@ -291,7 +303,6 @@ cJSON *byd_ble_dk_status(byd_key_family_t family)
     else cJSON_AddNullToObject(out, "expireTime");
     xSemaphoreGive(config_mutex);
     cJSON_AddStringToObject(out, "state", atomic_load(&state));
-    cJSON_AddStringToObject(out, "unlockCmd", byd_legacy_unlock_cmd() == BYD_CMD_UNLOCK_ALT ? "06" : "05");
     return out;
 }
 
