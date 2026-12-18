@@ -1,6 +1,6 @@
-# ESP32-C3 / ESP32-S3 车控固件
+# ESP32-C3 / ESP32-S3 车控固件（v2.2.3）
 
-三种构建都支持 BYD Legacy 老钥匙 BLE 直控、远距预连、USB 配网和 Web OTA。开发板检测到已绑定设备的远距信号后，可提前连接车机并鉴权，靠近触发时复用连接。手机可通过系统蓝牙配对提供靠近与远离信号。
+三种构建均内置比亚迪老钥匙（Legacy，实时密钥派生算法）与新钥匙（DK）双协议 BLE 直控、远距预连、首页「解锁组合自动测试」（最多 4 组：`老钥匙 / 新钥匙 × 公开 / 随机`，固定使用 `0x05` 车门解锁）、息屏 HID 快连（`152.5–211.25 ms`，`HID Information = 0x03`）、纯蓝牙自动熄火/关窗与开空调（`0x03`）手动实测、车旁失联兜底自动锁车、最多 4 台多设备蓝牙绑定（兼容 Android / iPhone HID `0x1812`）、USB 配网和 Web OTA。开发板检测到已绑定设备的远距信号后，可提前连接车机并鉴权，靠近触发时复用连接。
 
 | 方案 | 硬件 | 控车链路 | BOOT |
 | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-c3 -D IDF_TARGET=esp32c3 -D 
 idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D SDKCONFIG=sdkconfig.ble-s3 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.status.defaults;sdkconfig.bleonly.defaults" build
 ```
 
-首次刷写可直接使用 [Windows 刷机助手](../../pc-flasher/README.md)。选择与硬件匹配的方案即可，老钥匙密钥派生已内置于固件，无需刷写或上传 `bydseed.bin`。
+首次刷写可直接使用安卓手机 OTG（[车控配网助手 APK](../../README.md)）或 [Windows 刷机助手](../../pc-flasher/README.md)，选择与硬件匹配的方案一键刷入即可。
 
 ## USB 串口配网协议
 
@@ -52,13 +52,13 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D 
 
 | 分区 | 起始地址 | 大小 | 用途 |
 | --- | --- | --- | --- |
-| `nvs` | `0x9000` | 20 KiB | 网络、绑定与老钥匙配置 |
+| `nvs` | `0x9000` | 20 KiB | 网络、多设备绑定、老钥匙与新钥匙（DK）配置 |
 | `otadata` | `0xe000` | 8 KiB | OTA 启动槽选择 |
 | `app0` | `0x10000` | 1.625 MiB | 应用槽 0 |
 | `app1` | `0x1b0000` | 1.625 MiB | 应用槽 1 |
 | `smsdata` | `0x350000` | 640 KiB | 保留分区（兼容既有 Web OTA 布局，固件不再读写） |
 | `coredump` | `0x3f0000` | 64 KiB | 崩溃转储 |
 
-老钥匙已通过内置模幂与 CRC-32 实时派生会话密钥，不再需要 `bydseed.bin` 文件或 `bydtab`/`smsdata` 分区。保持 `app0`/`app1` 偏移不变，便于已刷旧版固件的设备直接通过网页 OTA 升级。
+老钥匙已内置实时模幂与 CRC-32 会话密钥派生算法，并保持既有 `app0`/`app1` 分区偏移不变，已刷旧版固件的设备可直接通过网页 OTA 无损升级。
 
-在管理页「设置 → 固件升级 (OTA)」上传同板型的应用镜像，可选对应方案目录中的 `app.bin`。升级写入备用槽，校验后重启切换，保留共用的 NVS。重连后可通过 `GET /api/status` 的 `firmware.partition` 和 `firmware.nextPartition` 核对当前槽与备用槽。
+在管理页「设置 → 固件升级 (OTA)」上传同板型的应用镜像（或 Release 中的 `ota-*-v2.2.3.bin`）。升级写入备用槽，校验后重启切换，保留共用的 NVS。重连后可通过 `GET /api/status` 的 `firmware.partition` 和 `firmware.nextPartition` 核对当前槽与备用槽。

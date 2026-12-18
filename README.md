@@ -1,10 +1,10 @@
-# 比亚迪无感控车套件 v2.2
+# 比亚迪无感控车套件 v2.2.3
 
 可从 [GitHub Releases](https://github.com/Ling-G/byd-vehicle-control/releases) 直接下载 `vehicle-control.apk`（安卓手机 OTG 一体化刷机 + 配网 + 写钥匙）、`QCBY-ESP32-Flasher.exe`（Windows 单文件刷机助手）和独立网页 OTA 升级包（`ota-*-v2.2.3.bin`）。请使用同一版本的 `SHA256SUMS.txt` 校验文件。
 
 公开版 4G 固件的 `CONFIG_QCBY_GATEWAY_URL` 默认为 `https://gateway.example.com/byd`（占位地址）。使用 4G 兜底前，请在 ESP-IDF menuconfig 的 `QCBY board application` 中设置自建网关的 HTTPS 地址（末尾不加斜杠），重新编译并刷入固件。纯蓝牙版无需配置网关。
 
-## v2.2 核心特性
+## v2.2.3 核心特性
 - **首页「解锁组合自动测试」（最多 4 组）+ 息屏 HID 快连优化（v2.2.3 更新）**：网页后台首页支持依次自动实测 `老钥匙/新钥匙 × 公开/随机`（固定使用唯一车门解锁指令 `0x05`，已移除会触发开后备箱的 `0x06`；未配置钥匙自动跳过、测试期间不改原配置），测完一键应用生效钥匙与车机地址类型；「蓝牙」页扩展指令实测区新增纯蓝牙开空调（`0x03`）手动测试按钮；同时将 HID 后台回连广播提速至 `152.5–211.25 ms`（`HID Flags=0x03`），大幅改善小米 HyperOS 2 / iPhone 息屏走近回连体验。
 - **老钥匙内置实时密钥派生算法**：固件端内置 16 位 DH 模幂与 CRC-32 实时派生老钥匙会话密钥（全 65,536 项 100% 字节一致验证，实车实测通过）；保持 `partitions.csv` 布局不变，旧版板子可直接通过网页 OTA 无损升级。
 - **安卓手机 USB OTG 一键刷机与配网（免电脑）**：一体化 `vehicle-control.apk` 内置三套最新固件（`c3-4g-ble`、`c3-bleonly`、`s3-bleonly`），支持 Type-C / OTG 直连 ESP32-C3/S3 自动识别芯片、高速 Stub 刷写、MD5 校验、标准 4 分区 ZIP 导入、USB 串口配网及双 Type-C 接口切换提示与一键重连（实机验证小米手机直刷 ESP32-S3 + USB 配网通过）。
@@ -46,13 +46,13 @@ USB 配网使用 `QCBY_HELLO`、`QCBY_WIFI_SCAN`、`QCBY_WIFI_SET` 和 `QCBY_NET
 
 ### Android 与网关
 
-设置 `JAVA_HOME` 指向 JDK 17。Android 还需 SDK Platform 36、Build-Tools 36.1.0 和 Kotlin 2.0.21。脚本默认从 Gradle 缓存查找编译器，另备编译器及运行库时可用 `-KotlinLib` 指定目录；传入 `-FirmwareBundles` 可将三套无种子表固件一并内置到 APK 中：
+设置 `JAVA_HOME` 指向 JDK 17。Android 还需 SDK Platform 36、Build-Tools 36.1.0 和 Kotlin 2.0.21。脚本默认从 Gradle 缓存查找编译器，另备编译器及运行库时可用 `-KotlinLib` 指定目录；传入 `-FirmwareBundles` 可将三套最新固件一并内置到 APK 中：
 
 ```powershell
 # 仅构建应用（刷机时可通过系统文件选择器导入固件 ZIP）
 .\build-apk.ps1 -JavaHome $env:JAVA_HOME
 
-# 构建内置三套无种子表固件的一体化 APK
+# 构建内置三套最新固件的一体化 APK
 .\build-apk.ps1 -JavaHome $env:JAVA_HOME -FirmwareBundles .\pc-flasher\firmware-bundles
 
 # 构建独立 4G 兜底网关
@@ -78,7 +78,7 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D 
 
 ### Windows 刷机助手
 
-使用 Python 3.13 x64 和已准备好的 `pc-flasher/firmware-bundles/`（12 个无种子表镜像 + `manifest.json`）。打包前如有固件更新，先同步镜像和清单。
+使用 Python 3.13 x64 和已准备好的 `pc-flasher/firmware-bundles/`（12 个分区镜像 + `manifest.json`）。打包前如有固件更新，先同步镜像和清单。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\pc-flasher\build_exe.ps1
