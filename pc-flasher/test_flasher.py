@@ -194,6 +194,101 @@ class SerialTests(unittest.TestCase):
         self.assertIsNone(anchor.resolve([device("COM9"), device("COM10")]))
         self.assertEqual(anchor.resolve([device("COM9")]), "COM9")
         self.assertIsNone(PortAnchor("COM8", [device()]).resolve([device(serial_number="different", location="2-4")]))
+        self.assertIsNone(PortAnchor("COM8", [device()]).resolve([device(serial_number="replacement")]))
+
+    def test_hello_keeps_handle_and_partial_response_while_board_boots(self):
+        reply = packet("QCBY_RESP", cmd="hello", chip="esp32s3")
+        opened = []
+        clock = self.clock
+
+        class DelayedSerial(FakeSerial):
+            def __init__(self, port):
+                opened.append(port)
+                super().__init__(clock, lambda _: b"")
+                self.started = clock()
+                self.chunks = [(1.1, reply[:16]), (1.8, reply[16:])]
+
+            def read(self, size):
+                if self.chunks and self.clock() - self.started >= self.chunks[0][0]:
+                    self.input.extend(self.chunks.pop(0)[1])
+                return super().read(size)
+
+        usb = UsbSetup(lambda: [device()], DelayedSerial, clock, clock.advance)
+        result = usb.hello(PortAnchor("COM8", [device()]), 15)
+        self.assertEqual(result["chip"], "esp32s3")
+        self.assertEqual(opened, ["COM8"])
+        self.assertLess(clock.now, 103)
+
+    def test_uart_waits_for_firmware_then_scans_and_provisions_on_same_port(self):
+        for vid in (0x1a86, 0x10c4, 0x0403):
+            with self.subTest(vid=vid):
+                dev = device(vid=vid, pid=0x7523)
+                self.writes.clear()
+                def reply(line):
+                    if line == b"QCBY_HELLO\n":
+                        if len(self.writes) < 3:
+                            return b"booting\r\n"
+                        return packet("QCBY_RESP", cmd="hello", chip="esp32s3", transport="uart0", uart0Ready=True)
+                    if line == b"QCBY_WIFI_SCAN\n":
+                        return packet("QCBY_RESP", cmd="wifi_scan", ok=True, aps=[dict(ssid=SSID, rssi=-46)])
+                    self.assertEqual(line, encode_wifi(SSID, PASSWORD) + b"\n")
+                    return (packet("QCBY_RESP", cmd="wifi_set", ok=True) +
+                            packet("QCBY_EVENT", event="lan_ready", ssid=SSID, **network()))
+                usb = self.setup_usb(reply, lambda: [dev])
+                board = usb.hello(PortAnchor("COM8", [dev]), 15)
+                self.assertEqual(board["transport"], "uart0")
+                self.assertTrue(board["uart0Ready"])
+                self.assertEqual(usb.scan("COM8")["aps"][0]["ssid"], SSID)
+                result = usb.set_wifi("COM8", SSID, encode_wifi(SSID, PASSWORD), Mock())
+                self.assertEqual(result["url"], ADDRESS)
+                self.assertEqual(len(self.writes), 5)
+
+    def test_busy_during_serial_provision_does_not_resend(self):
+        usb = self.setup_usb(lambda _: packet("QCBY_RESP", cmd="wifi_set", ok=False, error="busy"))
+        with self.assertRaisesRegex(OperationError, "未写入") as error:
+            usb.set_wifi("COM8", SSID, encode_wifi(SSID, PASSWORD), Mock())
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_reenumeration_after_silent_open_and_stale_handle_recovery(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                ports, opened = [device()], []
+                def open_port(port):
+                    opened.append(port)
+                    if len(opened) == 1:
+                        if changed:
+                            ports[:] = [device("COM17")]
+                        return FakeSerial(self.clock, lambda _: b"")
+                    return FakeSerial(self.clock, lambda _: packet("QCBY_RESP", cmd="hello", chip="esp32c3"))
+                usb = UsbSetup(lambda: ports, open_port, self.clock, self.clock.advance)
+                result = usb.hello(PortAnchor("COM8", ports), 15)
+                self.assertEqual(opened, ["COM8", "COM17" if changed else "COM8"])
+                self.assertEqual(result["port"], opened[-1])
+
+    def test_hello_distinguishes_firmware_boot_and_port_errors_without_raw_logs(self):
+        for data, expected in [
+            (b"", "未收到数据"),
+            (b"waiting for download\r\n", "下载模式"),
+            (b"Brownout detector was triggered\n", "供电不足"),
+            (b"Guru Meditation Error: Core 0 panic\n", "启动异常"),
+            (f"boot {LAN_CODE} {PASSWORD} {AP_PASSWORD}\r\n".encode(), "已收到串口数据"),
+            (packet("QCBY_RESP", cmd="hello", ok=False, error=PASSWORD), "设备信息不完整"),
+        ]:
+            with self.subTest(expected=expected):
+                usb = self.setup_usb(lambda _: data)
+                with self.assertRaisesRegex(OperationError, expected) as caught:
+                    usb.hello(PortAnchor("COM8", [device()]), 2)
+                self.assertIn("COM8", str(caught.exception))
+                for secret in (PASSWORD, LAN_CODE, AP_PASSWORD):
+                    self.assertNotIn(secret, str(caught.exception))
+        for listing, message in [([], "未找到原开发板"), ([device()], "无法打开")]:
+            factory = Mock(side_effect=PermissionError(PASSWORD))
+            usb = UsbSetup(lambda: listing, factory, self.clock, self.clock.advance)
+            with self.assertRaisesRegex(OperationError, message) as caught:
+                usb.hello(PortAnchor("COM8", [device()]), 2)
+            self.assertNotIn(PASSWORD, str(caught.exception))
+        self.assertEqual(set(self.writes), {b"QCBY_HELLO\n"})
 
     def test_older_firmware_can_omit_hotspot_password(self):
         hello = packet("QCBY_RESP", cmd="hello", chip="esp32c3", apSsid=AP_SSID)
@@ -414,6 +509,28 @@ class HttpTests(unittest.TestCase):
         self.attach_flash.assert_not_called()
         self.erase_region.assert_not_called()
         self.write_flash.assert_not_called()
+
+    def test_wifi_reselect_after_bridge_flash_does_not_redetect_or_reflash(self):
+        self.ports[:] = [device(vid=0x1a86, pid=0x7523)]
+        self.serial_factory.side_effect = lambda port: FakeSerial(self.clock, lambda _: b"", self.serial_writes)
+        self.assertTrue(self.request("/api/ports")[1]["ports"][0]["usbBridge"])
+        status, failure = self.request("/api/usb/hello", {"port": "COM8", "reselect": True})
+        self.assertEqual(status, 504)
+        self.assertIn("USB 转串口", failure["error"])
+        self.assertIn("双口固件", failure["error"])
+        attempts = len(self.serial_writes)
+        self.assertGreater(attempts, 1)
+        self.ports[:] = [device("COM17"), device("COM18", serial_number="other", location="2-3")]
+        self.assertTrue(self.request("/api/ports")[1]["ports"][0]["nativeUsb"])
+        self.assertEqual(self.request("/api/usb/hello", {"port": "COM8", "waitSeconds": 1})[0], 504)
+        self.assertEqual(self.serial_writes, [b"QCBY_HELLO\n"] * attempts)
+        self.serial_factory.side_effect = lambda port: FakeSerial(self.clock, self.serial_reply, self.serial_writes)
+        status, response = self.request("/api/usb/hello", {"port": "COM17", "reselect": True})
+        self.assertEqual((status, response["port"]), (200, "COM17"))
+        self.assertEqual(self.serial_writes, [b"QCBY_HELLO\n"] * (attempts + 1))
+        self.detect_chip.assert_not_called()
+        self.write_flash.assert_not_called()
+        self.erase_region.assert_not_called()
 
     def test_skip_seed_and_preserve_nvs_on_s3(self):
         self.chip.CHIP_NAME = "ESP32-S3"

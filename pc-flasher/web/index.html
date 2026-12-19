@@ -27,6 +27,7 @@
           <li data-index="3"><span class="step-index" aria-hidden="true">3</span><div><strong>连接家庭 <span class="keep-together">Wi-Fi</span></strong><small>通过 USB 写入网络设置</small></div></li>
           <li data-index="4"><span class="step-index" aria-hidden="true">4</span><div><strong>配网完成</strong><small>打开局域网管理后台</small></div></li>
           <li data-index="5"><span class="step-index" aria-hidden="true">5</span><div><strong>扫码写入蓝牙钥匙</strong><small>官方 App 扫码直推板端</small></div></li>
+          <li data-index="6"><span class="step-index" aria-hidden="true">6</span><div><strong>配置完成</strong><small>前往车旁测试</small></div></li>
         </ol>
         <div class="sidebar-foot" id="device-summary">等待开发板连接</div>
       </aside>
@@ -34,7 +35,7 @@
         <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
         <section class="panel" id="step-1" aria-labelledby="title-1">
           <div class="panel-head"><h2 id="title-1" tabindex="-1">连接开发板</h2><span class="tag" id="port-status">等待 USB</span></div>
-          <p>用支持数据传输的 USB 线连接 ESP32-C3 或 ESP32-S3。检测前请关闭串口监视器。</p>
+          <p>双口固件支持原生 USB 和 UART/COM 转串口。刷机和配网可用同一条数据线，无需换口。检测前请关闭串口监视器。</p>
           <label for="ports">USB 串口</label>
           <div class="control-row">
             <select id="ports"><option value="">正在查找串口…</option></select>
@@ -91,7 +92,14 @@
             </div>
           </div>
           <p id="usb-message" role="status">正在等待开发板的 USB 配网服务…</p>
-          <button id="retry-usb" class="button secondary" type="button" hidden>重新连接 USB</button>
+          <div id="usb-recovery" hidden>
+            <label for="wifi-port">配网串口</label>
+            <div class="control-row">
+              <select id="wifi-port"></select>
+              <button id="refresh-usb" class="button secondary" type="button">刷新串口</button>
+            </div>
+            <button id="retry-usb" class="button primary" type="button">重新连接 USB</button>
+          </div>
           <div id="wifi-fields" hidden>
             <div class="scan-head"><p>开发板仅支持 2.4 GHz Wi-Fi。可以从列表选择，也可以手动输入。</p><button id="scan" class="button secondary" type="button">重新扫描</button></div>
             <div id="networks" class="networks" aria-label="扫描到的 Wi-Fi" hidden></div>
@@ -134,12 +142,13 @@
         </section>
         <section class="panel" id="step-5" aria-labelledby="title-5" hidden>
           <div class="panel-head"><h2 id="title-5" tabindex="-1">扫码写入蓝牙钥匙</h2><span class="tag" id="qr-tag">等待扫码</span></div>
-          <p>点击生成授权二维码，用手机上的「比亚迪官方 App」（安卓 / iOS 均可）直接对准电脑屏幕扫一扫并点击确认。</p>
+          <p>生成二维码后，用比亚迪官方 App（安卓或 iOS）扫码并确认。</p>
+          <div id="qr-owner-hint" class="next-step"><strong>仅限车主账号扫码</strong>。授权账号不支持，请先在比亚迪官方 App 中切换到车主账号。</div>
           <div class="qr-box">
             <p id="qr-status" class="micro" role="status">尚未开始扫码。</p>
             <div id="qr-frame" class="qr-frame" hidden><img id="qr-img" alt="比亚迪手表授权二维码"></div>
             <div class="actions">
-              <button id="qr-start" class="button primary" type="button">生成授权二维码</button>
+              <button id="qr-start" class="button primary" type="button" aria-describedby="qr-owner-hint">生成授权二维码</button>
               <button id="qr-cancel" class="button secondary" type="button" hidden>取消扫码</button>
             </div>
           </div>
@@ -209,17 +218,37 @@
             <div class="actions">
               <button id="push-key" class="button primary" type="submit">写入并核对老钥匙</button>
             </div>
-            <p class="micro">写入校验需 v2.3.0 及以上固件。校验完成后可单独测试鉴权，车辆动作以实际状态为准。</p>
-            <div id="push-result" class="connected" role="status" hidden></div>
-            <div id="dk-followup" hidden>
-              <div class="actions">
-                <button id="test-dk-auth" class="button secondary" type="button">立即测试新钥匙鉴权（不控车）</button>
-                <a id="open-dk-admin" class="button link" target="_blank" rel="noopener noreferrer">打开开发板管理后台 ↗</a>
-              </div>
-              <p id="dk-test-result" class="micro" role="status" hidden></p>
-            </div>
+            <p class="micro">写入校验需 v2.3.0 及以上固件，车辆动作请到车旁以实际状态为准。</p>
+            <p id="write-error" class="notice error" role="alert" hidden></p>
           </form>
           <button class="button quiet back" id="back-qr" type="button">← 返回上一步</button>
+        </section>
+        <section class="panel" id="step-6" aria-labelledby="title-6" hidden>
+          <div class="finish-heading">
+            <span aria-hidden="true">✓</span>
+            <div>
+              <h2 id="title-6" tabindex="-1" aria-describedby="push-result">配置完成</h2>
+              <p id="push-result"></p>
+            </div>
+          </div>
+          <h3>带上开发板，去车旁测试</h3>
+          <p>钥匙已在开发板上启用。助手没有发送控车指令，车门能否开锁还需现场确认。</p>
+          <ol class="test-guide">
+            <li><strong>给开发板供电，连接管理页</strong>
+              <p>停车熄火，随身带好实体钥匙。手机连接名称以 QCBY- 开头的热点，在浏览器打开 <b>192.168.4.1</b>。找不到热点时，短按 BOOT 开启 Wi-Fi。</p>
+            </li>
+            <li><strong>先手动测试解锁和锁车</strong>
+              <p>在「总览」点「解锁车门」，拉门确认。关好车门再点「锁车」，现场确认门已锁好。</p>
+            </li>
+            <li><strong>再测试靠近和远离</strong>
+              <p>在「蓝牙」中配对手机，按需开启自动解锁和锁车并保存。先用「仅记录演练」走远再靠近，核对日志后关闭演练再实测。离车前确认已锁车。</p>
+            </li>
+          </ol>
+          <div class="actions">
+            <a id="open-key-admin" class="button primary" target="_blank" rel="noopener noreferrer">打开开发板管理页 ↗</a>
+            <button id="back-to-key" class="button link" type="button">返回钥匙设置</button>
+          </div>
+          <p class="micro" id="admin-hint"></p>
         </section>
       </div>
     </div>

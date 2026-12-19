@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -26,6 +27,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -86,11 +88,14 @@ class LegacyKeyActivity : Activity() {
     private lateinit var boardMessage: TextView
     private lateinit var detect: Button
     private lateinit var write: Button
-    private lateinit var testDkAuthBtn: Button
     private lateinit var tabFlasherBtn: Button
     private lateinit var tabKeySyncBtn: Button
     private lateinit var flasherContainer: LinearLayout
     private lateinit var keySyncContainer: LinearLayout
+    private lateinit var setupScroll: ScrollView
+    private lateinit var completion: LinearLayout
+    private lateinit var completionMessage: TextView
+    private var keyScrollY = 0
     private lateinit var flasherPanel: UsbFlasherPanel
     private var showingFlasher = true
     private var editingDkMode = false
@@ -200,11 +205,11 @@ class LegacyKeyActivity : Activity() {
         }
         root.addView(header)
         val content = column().apply { setPadding(dp(16), dp(8), dp(16), dp(28)) }
-        val scroll = ScrollView(this).apply {
+        setupScroll = ScrollView(this).apply {
             isFillViewport = true
             addView(content)
         }
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(setupScroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         flasherContainer = column()
         flasherPanel = UsbFlasherPanel(this) { provisionedIp, provisionedCode, provisionedBleOnly ->
@@ -218,6 +223,11 @@ class LegacyKeyActivity : Activity() {
         buildKeyCard(keySyncContainer)
         buildBoardCard(keySyncContainer)
         content.addView(keySyncContainer)
+        completion = column().apply {
+            visibility = View.GONE
+            isFocusableInTouchMode = true
+        }
+        content.addView(completion)
         switchTab(true)
         setContentView(root)
         if (Build.VERSION.SDK_INT >= 33) {
@@ -250,7 +260,8 @@ class LegacyKeyActivity : Activity() {
 
     private fun buildQrCard(content: LinearLayout) {
         val panel = card(content, "官方比亚迪 App 扫码获取钥匙")
-        add(panel, label("点击生成授权二维码，用手机上的「比亚迪官方 App」扫码并确认；单机可先保存二维码到相册再从相册识别。", 13, MUTED), 6)
+        add(panel, label("仅限车主账号扫码，授权账号不支持。", 15, ACCENT, true), 10)
+        add(panel, label("请先在比亚迪官方 App 中切换到车主账号，再扫码确认。使用同一部手机时，可先保存二维码，再从相册识别。", 13, MUTED), 6)
         qrStatus = label("尚未开始扫码。", 14, MUTED)
         add(panel, qrStatus, 10)
         familyBadge = label("", 14, ACCENT, true).apply {
@@ -324,11 +335,17 @@ class LegacyKeyActivity : Activity() {
             Toast.makeText(this, "正在刷入固件，请等待刷写完成后再切换页面。", Toast.LENGTH_SHORT).show()
             return
         }
+        val leavingCompletion = completion.visibility == View.VISIBLE
+        completion.visibility = View.GONE
         showingFlasher = showFlasher
         flasherContainer.visibility = if (showFlasher) View.VISIBLE else View.GONE
         keySyncContainer.visibility = if (showFlasher) View.GONE else View.VISIBLE
         styleTabButton(tabFlasherBtn, showFlasher)
         styleTabButton(tabKeySyncBtn, !showFlasher)
+        if (leavingCompletion) {
+            completion.removeAllViews()
+            setupScroll.post { setupScroll.scrollTo(0, if (showFlasher) 0 else keyScrollY) }
+        }
     }
 
     private fun styleTabButton(btn: Button, selected: Boolean) {
@@ -361,6 +378,8 @@ class LegacyKeyActivity : Activity() {
     private fun handleBack() {
         if (flasherPanel.isFlashing()) {
             Toast.makeText(this, "正在刷入固件，请勿退出应用。", Toast.LENGTH_SHORT).show()
+        } else if (completion.visibility == View.VISIBLE) {
+            switchTab(false)
         } else if (WatchQrManager.isRunning()) {
             cancelWatchQr()
         } else {
@@ -504,7 +523,6 @@ class LegacyKeyActivity : Activity() {
         legacyFieldsBox.visibility = if (dk) View.GONE else View.VISIBLE
         dkFieldsBox.visibility = if (dk) View.VISIBLE else View.GONE
         write.text = if (dk) "写入并核对 DK 新钥匙" else "写入并核对老钥匙"
-        testDkAuthBtn.visibility = if (dk) View.VISIBLE else View.GONE
         updateControls()
     }
 
@@ -779,17 +797,13 @@ class LegacyKeyActivity : Activity() {
             }
         }
         add(panel, detect, 12)
-        add(panel, label("写入校验需 v2.3.0 或更新固件。鉴权测试使用板上已保存的 DK。", 13, MUTED), 8)
+        add(panel, label("写入校验需 v2.3.0 或更新固件。", 13, MUTED), 8)
         boardMessage = label("尚未检测开发板。", 14, MUTED).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         add(panel, boardMessage, 10)
         write = button("一键写入并验证", true) { writeKey() }
         add(panel, write, 12)
-        testDkAuthBtn = button("仅测新钥匙鉴权（不控车）") { testDkAuth() }.apply {
-            visibility = View.GONE
-        }
-        add(panel, testDkAuthBtn, 8)
     }
 
     private fun addressPosition(type: Int) = if (type in 0..1) type + 1 else 0
@@ -855,13 +869,15 @@ class LegacyKeyActivity : Activity() {
                 saveDkKey(cache)
                 result
             }) { dkStatus, saved ->
+                val address = if (dkStatus.carAddrType == 1) "Random" else "Public"
                 showMessage(
                     listOf(
                         "DK 已保存并核对，已启用 · 槽位 ${dkStatus.keySlot} · ${dkStatus.dkLen} 字节 · ${if (dkStatus.carAddrType == 1) "Random" else "Public"}。",
-                        "尚未测试本次车机鉴权，未发送控车指令。可在车旁点击「仅测新钥匙鉴权」。",
+                        "尚未测试本次车机鉴权，未发送控车指令。请到车旁确认实际控车效果。",
                         saved
                     ).filter { it.isNotEmpty() }.joinToString("\n")
                 )
+                showKeyCompletion(selected.target.ip, "新钥匙（DK） · 槽位 ${dkStatus.keySlot} · $address", saved)
             }
             return
         }
@@ -882,22 +898,61 @@ class LegacyKeyActivity : Activity() {
         }) { status, saved ->
             val address = if (status.carAddrType == 1) "Random" else "Public"
             showBoardStatus(status, "老钥匙已保存并核对，已启用 · $address。尚未测试本次车机鉴权，未发送控车指令。", saved)
+            showKeyCompletion(selected.target.ip, "老钥匙（Legacy） · $address", saved)
         }
     }
 
-    private fun testDkAuth() {
-        val selected = selection() ?: return
-        withBoard(selected, "正在执行新钥匙安全鉴权测试（不控车，最长约 25 秒）…", Esp32LegacyClient::testDkAuth) { res, saved ->
-            val summary = buildString {
-                append(if (res.ok) "新钥匙鉴权通过！" else "新钥匙鉴权未通过：")
-                if (res.stage.isNotEmpty()) append(" 阶段=${res.stage}")
-                res.status?.let { append(" status=${String.format(Locale.ROOT, "%02X", it)}") }
-                if (res.elapsedMs > 0L) append(" (${res.elapsedMs}ms)")
-                if (res.message.isNotEmpty()) append("\n${res.message}")
-                append("\n本次仅测试车机鉴权，未发送控车指令。")
-                if (saved.isNotEmpty()) append("\n$saved")
-            }
-            showMessage(summary, !res.ok)
+    private fun showKeyCompletion(boardIp: String, key: String, notice: String) {
+        keyScrollY = setupScroll.scrollY
+        getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(setupScroll.windowToken, 0)
+        completion.removeAllViews()
+        val success = 0xff60dfb5.toInt()
+        val summary = column().apply {
+            background = shape(PANEL, EDGE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            addView(label("✓  配置完成", 24, success, true))
+            add(this, label(key, 15, TEXT, true), 8)
+            add(this, label("开发板已保存、核对并启用钥匙。助手未发送控车指令，请到车旁确认实际门锁状态。", 14, MUTED), 6)
+            if (notice.isNotEmpty()) add(this, label(notice, 14, ACCENT), 8)
+        }
+        add(completion, summary, 8)
+        val guide = card(completion, "带上开发板，去车旁测试")
+        fun instruction(title: String, body: String) {
+            add(guide, label(title, 16, ACCENT, true), 16)
+            add(guide, label(body, 14, TEXT).apply { setLineSpacing(dp(3).toFloat(), 1f) }, 5)
+        }
+        val hotspot = Esp32LegacyClient.Target.HOTSPOT_IP
+        instruction("1  给开发板供电，连接管理页",
+            "停车熄火，随身带好实体钥匙。手机连接名称以 QCBY- 开头的热点，打开 $hotspot。找不到热点时，短按 BOOT 开启 Wi-Fi。")
+        instruction("2  先手动测试解锁和锁车",
+            "在「总览」点「解锁车门」，拉门确认。关好车门再点「锁车」，现场确认门已锁好。")
+        instruction("3  再测试靠近和远离",
+            "在「蓝牙」中配对手机，按需开启自动解锁和锁车并保存。先用「仅记录演练」走远再靠近，核对日志后关闭演练再实测。离车前确认已锁车。")
+        if (boardIp != hotspot) {
+            add(guide, label("离开当前局域网前，请记好开发板热点密码。", 13, MUTED), 12)
+        }
+        add(completion, button("打开开发板管理页 ↗", true) { openBoardPage(boardIp) }, 14)
+        if (boardIp != hotspot) {
+            add(completion, label("当前局域网地址 $boardIp", 13, MUTED).apply { gravity = Gravity.CENTER }, 5)
+            add(completion, button("已连接开发板热点，打开 $hotspot") { openBoardPage(hotspot) }, 10)
+        }
+        completionMessage = label("", 14, MUTED).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        add(completion, completionMessage, 8)
+        add(completion, button("返回钥匙设置") { switchTab(false) }, 10)
+        keySyncContainer.visibility = View.GONE
+        completion.visibility = View.VISIBLE
+        completion.requestFocus()
+        setupScroll.post { if (completion.visibility == View.VISIBLE) setupScroll.scrollTo(0, 0) }
+    }
+
+    private fun openBoardPage(boardIp: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://$boardIp/")))
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "请用浏览器打开 http://$boardIp/", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -975,6 +1030,11 @@ class LegacyKeyActivity : Activity() {
     private fun showMessage(text: String, error: Boolean = false) {
         boardMessage.text = text
         boardMessage.setTextColor(if (error) ERROR else MUTED)
+        if (completion.visibility == View.VISIBLE) {
+            completionMessage.text = text
+            completionMessage.setTextColor(if (error) ERROR else MUTED)
+            completionMessage.visibility = View.VISIBLE
+        }
     }
 
     private fun updateControls() {
@@ -996,6 +1056,7 @@ class LegacyKeyActivity : Activity() {
 
         val idle = !busy
         val keyIdle = idle && !keyCacheBusy && !qrRunning
+        tabFlasherBtn.isEnabled = idle || showingFlasher
         val hasMac = LegacyKeyConfig.normalizeMac(mac.text.toString()) != null
         listOf(lanMode, ip, lanCode, detect).forEach { it.isEnabled = idle }
         listOf(mac, phone, password, bleOnly, legacyAddrType, showPassword, dkMac, dkAddrType, dkSlot, dkKeyInput, showDkKey, modeLegacyBtn, modeDkBtn)
@@ -1005,13 +1066,12 @@ class LegacyKeyActivity : Activity() {
         } else {
             keyIdle && hasMac && phoneValid && passwordValid
         }
-        testDkAuthBtn.isEnabled = keyIdle
         val hasKeyData = hasSavedLegacyKey || hasSavedDkKey || mac.length() > 0 || phone.length() > 0 ||
             password.length() > 0 || dkMac.length() > 0 || dkSlot.length() > 0 || dkKeyInput.length() > 0 ||
             phoneCandBox.childCount > 0
         clearKey.visibility = if (hasKeyData) View.VISIBLE else View.GONE
         clearKey.isEnabled = keyIdle && hasKeyData
-        listOf(detect, write, testDkAuthBtn, clearKey).forEach { it.alpha = if (it.isEnabled) 1f else .5f }
+        listOf(detect, write, clearKey).forEach { it.alpha = if (it.isEnabled) 1f else .5f }
         qrStartBtn.isEnabled = idle && !keyCacheBusy
         qrStartBtn.alpha = if (qrStartBtn.isEnabled) 1f else .5f
         qrCancelBtn.visibility = if (qrRunning) View.VISIBLE else View.GONE

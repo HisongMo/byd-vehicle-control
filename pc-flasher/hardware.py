@@ -13,6 +13,7 @@ from serial.tools import list_ports
 
 BRIDGE_VIDS = {0x1A86, 0x10C4, 0x0403}
 ESPRESSIF_VID = 0x303A
+USB_JTAG_PID = 0x1001
 PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 BOARD_KEYS = ("chip", "has4g", "hasSeed", "staConnected", "ip", "url", "apIp", "lanCode", "staSsid")
 OPTIONAL_SEED_KEYS = ("seedSize", "seedMode")
@@ -60,6 +61,8 @@ def available_ports():
 
 def describe_port(item):
     return {"device": item.device, "description": item.description, "vid": item.vid, "pid": item.pid,
+            "nativeUsb": (item.vid, item.pid) == (ESPRESSIF_VID, USB_JTAG_PID),
+            "usbBridge": item.vid in BRIDGE_VIDS,
             "likelyEsp": item.vid in BRIDGE_VIDS or item.vid == ESPRESSIF_VID}
 
 
@@ -75,11 +78,13 @@ class PortAnchor:
             return self.name if any(item.device == self.name for item in ports) else None
 
         # Prefer identifiers that survive a Windows COM number change.
+        serial_id = getattr(original, "serial_number", None)
         for attr in ("serial_number", "location"):
             identity = getattr(original, attr, None)
             if identity:
                 matches = [item.device for item in ports
-                           if item.vid == original.vid and getattr(item, attr, None) == identity]
+                           if item.vid == original.vid and getattr(item, attr, None) == identity
+                           and (not serial_id or getattr(item, "serial_number", None) in (None, "", serial_id))]
                 if len(matches) == 1:
                     return matches[0]
                 if self.name in matches:
@@ -222,6 +227,8 @@ class UsbProtocol:
         self.connection = connection
         self.clock = clock
         self.buffer = bytearray()
+        self.saw_data = False
+        self.boot_issue = None
 
     def send(self, command):
         self.connection.write(command + b"\n")
@@ -232,6 +239,8 @@ class UsbProtocol:
             if end < 0:
                 count = min(4096, self.connection.in_waiting) or 1
                 self.buffer.extend(self.connection.read(count))
+                if self.buffer:
+                    self.saw_data = True
                 if len(self.buffer) > 16384:
                     del self.buffer[:-4096]
                 continue
@@ -245,6 +254,15 @@ class UsbProtocol:
                     continue
                 if isinstance(record, dict):
                     return kind, record
+            else:
+                # Retain only a fixed diagnosis. Raw serial output can include credentials.
+                lower = line.lower()
+                if b"waiting for download" in lower or b"download(usb/uart" in lower:
+                    self.boot_issue = "download"
+                elif b"brownout detector was triggered" in lower or b"brownout_rst" in lower:
+                    self.boot_issue = "brownout"
+                elif b"guru meditation error" in lower or b"abort() was called" in lower or b"esp_error_check failed" in lower:
+                    self.boot_issue = "crash"
         return None, {}
 
     def response(self, command, deadline):
@@ -297,27 +315,85 @@ class UsbSetup:
 
     def hello(self, anchor, wait_seconds):
         deadline = self.clock() + wait_seconds
+        port = anchor.name
+        issue = "missing"
         while self.clock() < deadline:
-            port = anchor.resolve(self.ports())
-            if port:
-                try:
+            try:
+                issue = "enumeration"
+                ports = self.ports()
+                resolved = anchor.resolve(ports)
+                if not resolved:
+                    issue = "missing"
+                else:
+                    port = resolved
+                    device = next(item for item in ports if item.device == port)
+                    issue = "open"
                     with self.open_serial(port) as connection:
-                        usb = UsbProtocol(connection, self.clock)
-                        usb.send(b"QCBY_HELLO")
-                        record = usb.response("hello", min(deadline, self.clock() + 0.9))
-                        if record and record.get("ok", True) and record.get("chip"):
-                            board = {key: record.get(key) for key in BOARD_KEYS}
-                            if board["url"]:
-                                try:
-                                    validate_admin_url(board["url"])
-                                except OperationError:
-                                    board["url"] = ""
-                            seed_meta = {key: record[key] for key in OPTIONAL_SEED_KEYS if key in record}
-                            return {"ok": True, "port": port, **board, **seed_meta, **hotspot_details(record)}
-                except OSError:
-                    pass
-            self.sleep(min(0.2, max(0, deadline - self.clock())))
-        raise OperationError("等待 USB 配网回应超时。请确认开发板已启动并选择正确的串口。", 504)
+                        issue = "io"
+                        record, issue = self._probe_hello(connection, device, anchor, deadline)
+                        if record is not None:
+                            return self._board(port, record)
+            except OSError:
+                # Port may still be re-enumerating. Re-resolve only the selected board.
+                pass
+            delay = 0.5 if issue in ("open", "io") else 0.2
+            self.sleep(min(delay, max(0, deadline - self.clock())))
+        raise self._hello_error(port, issue)
+
+    def _probe_hello(self, connection, device, anchor, deadline):
+        # Opening a Windows COM port purges its receive queue. Keep the
+        # handle and partial JSON across probes while the board boots.
+        usb = UsbProtocol(connection, self.clock)
+        reopen_at = self.clock() + 6
+        while self.clock() < deadline:
+            usb.send(b"QCBY_HELLO")
+            record = usb.response("hello", min(deadline, self.clock() + 1.5))
+            if record is not None:
+                if record.get("ok", True) is not True or not isinstance(record.get("chip"), str) or not record["chip"]:
+                    raise self._hello_error(device.device, "invalid")
+                return record, None
+            if usb.boot_issue:
+                raise self._hello_error(device.device, usb.boot_issue)
+            # A reboot can replace a silent COM handle without changing its number.
+            if self.clock() >= deadline or (not usb.saw_data and self.clock() >= reopen_at):
+                break
+            if anchor.resolve(self.ports()) != device.device:
+                return None, "missing"
+        if device.vid in BRIDGE_VIDS:
+            return None, "bridge"
+        return None, "noise" if usb.saw_data else "silent"
+
+    @staticmethod
+    def _hello_error(port, issue):
+        messages = {
+            "enumeration": "无法读取串口列表。请检查 USB 连接和驱动后刷新串口。",
+            "missing": "未找到原开发板。请检查 USB 连接，刷新串口后选择该板新出现的端口。",
+            "open": "串口无法打开，可能被占用。请关闭串口监视器和其他刷机助手后重试。",
+            "io": "USB 通信中断。请重新插好数据线，等串口重新出现后重试。",
+            "download": "检测到下载模式。请松开 BOOT，短按 RESET 或 EN，等开发板启动后重试。",
+            "brownout": "检测到供电不足导致的复位。请检查供电和数据线，避免使用无源 USB 集线器。",
+            "crash": "检测到固件启动异常。请核对所选板型和固件，保留现场信息，先不要清空配置。",
+            "bridge": "USB 转串口未收到配网回应。请确认连接 UART0 并已刷入双口固件。旧版固件可改用原生 USB。",
+            "noise": "已收到串口数据，但未识别到配网回应。请核对端口及固件，松开 BOOT 后短按 RESET 再试。",
+            "silent": "串口已打开，未收到数据。请检查 USB 或 UART0 接口，松开 BOOT 后短按 RESET 再试。",
+            "invalid": "配网服务返回的设备信息不完整，请检查固件版本和板型。",
+        }
+        return OperationError(f"{port} · {messages[issue]}", 504 if issue in ("silent", "noise", "missing", "bridge") else 502)
+
+    @staticmethod
+    def _board(port, record):
+        board = {key: record.get(key) for key in BOARD_KEYS}
+        if record.get("transport") in ("usb_serial_jtag", "uart0"):
+            board["transport"] = record["transport"]
+        if type(record.get("uart0Ready")) is bool:
+            board["uart0Ready"] = record["uart0Ready"]
+        if board["url"]:
+            try:
+                validate_admin_url(board["url"])
+            except OperationError:
+                board["url"] = ""
+        seed_meta = {key: record[key] for key in OPTIONAL_SEED_KEYS if key in record}
+        return {"ok": True, "port": port, **board, **seed_meta, **hotspot_details(record)}
 
     def scan(self, port):
         with self.open_serial(port) as connection:
@@ -327,6 +403,8 @@ class UsbSetup:
         if record is None:
             raise OperationError("扫描 Wi-Fi 超时，可以手动输入网络名称。", 504)
         if record.get("ok") is not True:
+            if record.get("error") == "busy":
+                raise OperationError("开发板正在扫描或配网，完成后请重新扫描。", 409)
             raise OperationError("开发板暂时无法扫描 Wi-Fi，可以手动输入网络名称。", 502)
         return {"ok": True, "aps": scan_access_points(record)}
 
@@ -346,6 +424,8 @@ class UsbSetup:
                 kind, record = usb.receive(deadline)
                 if kind == b"QCBY_RESP" and record.get("cmd") == "wifi_set":
                     if record.get("ok") is not True:
+                        if record.get("error") == "busy":
+                            raise OperationError("开发板正在扫描或配网，本次设置未写入，请稍后重试。", 409)
                         raise OperationError("开发板未接受 Wi-Fi 设置。请检查名称和密码，稍后重试。", 502)
                     if not accepted:
                         accepted = True

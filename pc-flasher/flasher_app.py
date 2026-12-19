@@ -22,7 +22,7 @@ else:
     DEPENDENCY_ERROR = None
 
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 LAN_USER = "admin"
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -177,11 +177,16 @@ class Wizard:
 
     def hello(self, body):
         port = self.port_name(body)
+        reselect = self.flag(body, "reselect", False)
         wait = body.get("waitSeconds", 15)
         if type(wait) not in (int, float) or not 1 <= wait <= 30:
             raise OperationError("串口等待时间须为 1 至 30 秒。")
         with self.serial_operation():
-            anchor = self.anchors.get(port) or PortAnchor(port, self.ports())
+            # An explicit port choice after moving the cable replaces the flash
+            # anchor. Ordinary retries must still track the original USB device.
+            anchor = self.remember_port(port) if reselect else self.anchors.get(port)
+            if anchor is None:
+                anchor = PortAnchor(port, self.ports())
             result = self.usb.hello(anchor, wait)
             self.anchors.pop(port, None)
             result["lanUser"] = LAN_USER

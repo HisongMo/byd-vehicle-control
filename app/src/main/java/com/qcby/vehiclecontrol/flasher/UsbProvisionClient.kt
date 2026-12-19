@@ -70,9 +70,7 @@ internal class UsbProvisionClient(
                             return@use
                         }
                         val proto = LineProtocol(conn, clockMs)
-                        proto.send("QCBY_HELLO")
-                        val probeDeadline = minOf(deadline, clockMs() + 900L)
-                        val record = proto.response("hello", probeDeadline)
+                        val record = proto.helloUntil(minOf(deadline, clockMs() + 6_000L))
                         if (record != null && record.optBoolean("ok", true)) {
                             val chip = record.optString("chip", "").trim()
                             if (chip.isNotEmpty()) {
@@ -110,7 +108,7 @@ internal class UsbProvisionClient(
             val remain = deadline - clockMs()
             if (remain > 0) sleepMs(minOf(200L, remain))
         }
-        throw FlasherError("等待 USB 配网回应超时。请确认开发板已启动、数据线接在原生 USB 接口并已授予 USB 权限。")
+        throw FlasherError("等待 USB 配网回应超时。请检查开发板启动状态及 USB 权限。UART0 配网需要双口固件。")
     }
 
     fun scanWifi(device: UsbDeviceDescriptor): List<ScannedWifiAp> {
@@ -120,6 +118,7 @@ internal class UsbProvisionClient(
             proto.response("wifi_scan", clockMs() + 12_000L)
         } ?: throw FlasherError("扫描 Wi-Fi 超时，可以手动输入网络名称。")
         if (record.opt("ok") != true) {
+            if (record.optString("error") == "busy") throw FlasherError("开发板正在扫描或配网，完成后请重新扫描。")
             throw FlasherError("开发板暂时无法扫描 Wi-Fi，可以手动输入网络名称。")
         }
         return parseAccessPoints(record)
@@ -165,6 +164,7 @@ internal class UsbProvisionClient(
                 when {
                     kind == "QCBY_RESP" && record.optString("cmd") == "wifi_set" -> {
                         if (record.opt("ok") != true) {
+                            if (record.optString("error") == "busy") throw FlasherError("开发板正在扫描或配网，本次设置未写入，请稍后重试。")
                             throw FlasherError("开发板未接受 Wi-Fi 设置。请检查名称和密码，稍后重试。")
                         }
                         if (!accepted) {
@@ -265,6 +265,16 @@ internal class UsbProvisionClient(
                     }
                     pending = merged
                 }
+            }
+            return null
+        }
+
+        // Retain partial responses while the board is booting. Only retry the read-only handshake.
+        fun helloUntil(deadlineMs: Long): JSONObject? {
+            while (clockMs() < deadlineMs) {
+                checkInterrupted()
+                send("QCBY_HELLO")
+                response("hello", minOf(deadlineMs, clockMs() + 1_500L))?.let { return it }
             }
             return null
         }

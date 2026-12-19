@@ -244,7 +244,7 @@ internal class UsbFlasherPanel(
         add(
             step1Card,
             label(
-                "用支持数据传输的 Type-C / OTG 数据线连接 ESP32-C3 或 ESP32-S3（支持原生 USB-Serial/JTAG 及 CH340/CP2102/FTDI）。如开发板有两个 Type-C 接口（UART/COM 与 USB），建议优先插标有「USB」的原生接口。",
+                "用 Type-C / OTG 数据线连接 ESP32-C3 或 ESP32-S3。双口固件支持原生 USB 及连接 UART0 的 CH340、CP2102、FTDI 等转串口。",
                 13,
                 MUTED
             ),
@@ -303,7 +303,7 @@ internal class UsbFlasherPanel(
         helpBody = label(
             "1. 请确认手机已开启 OTG（部分手机需在系统设置中开启 OTG 供电），并使用支持数据传输的线缆。\n" +
                 "2. 如能看到设备但检测芯片失败，可按住开发板 BOOT 键，短按 RESET，再松开 BOOT 后点击「检测芯片」。\n" +
-                "3. 刷机支持 UART/COM 与原生 USB 两种接口；但后续通过 USB 配 Wi-Fi 必须接在原生 USB 接口（双 Type-C 口开发板如 ESP32-S3，请换插到标有「USB」的接口）。",
+                "3. 刷入双口固件后，原生 USB 和 UART/COM 口都可以直接配 Wi-Fi，无需换线。旧版固件请使用原生 USB 口。",
             12,
             MUTED
         ).apply { visibility = View.GONE }
@@ -762,20 +762,17 @@ internal class UsbFlasherPanel(
         wifiFieldsBox.visibility = View.GONE
         retryUsbBtn.visibility = View.GONE
         usbStatusTag.text = if (flashed) "刷写与 MD5 校验通过，等待 QCBY_HELLO" else "等待 USB 重连"
-        usbMessage.text = if (viaUartBridge) {
-            "当前连接的是串口芯片（UART/COM 口）；如果开发板有两个 Type-C 接口（如 ESP32-S3），请拔下数据线换插到标有「USB」的另一个接口，再点击下方「重新连接 USB」。"
-        } else {
-            "正在等待开发板的 USB 配网服务（如弹出 USB 权限框请点击允许；双 Type-C 口开发板请插标有「USB」的接口）…"
-        }
+        val portName = if (viaUartBridge) "USB 转串口" else "原生 USB"
+        usbMessage.text = "正在通过 $portName 连接配网服务。如弹出 USB 权限框，请点击允许。"
         showNotice("")
 
         runSerialWork("正在等待开发板 USB 配网响应…") {
-            provisioner.hello(anchor, waitSeconds = if (viaUartBridge) 3 else 15).also { hello ->
+            provisioner.hello(anchor).also { hello ->
                 if (flashed && hello.chip != detectedChip) throw FlasherError("重启后芯片不匹配，请重新选择设备。")
             }
         }.onError { err ->
             usbStatusTag.text = if (flashed) "刷写与 MD5 校验通过，重启后 USB 握手未确认" else "连接失败"
-            usbMessage.text = "如果开发板有两个 Type-C 接口（如 ESP32-S3 的 UART/COM 口和 USB 口），请拔下数据线换插到标有「USB」的另一个 Type-C 接口，再点下方「重新连接 USB」或返回重新选择设备；若已是原生 USB 口，可短按 RESET 后重试。"
+            usbMessage.text = "松开 BOOT，短按 RESET 后点「重新连接 USB」。若使用旧版固件，请改用原生 USB 口并重新选择设备。"
             retryUsbBtn.visibility = View.VISIBLE
             showNotice(err.message.orEmpty(), true)
         }.then { hello ->

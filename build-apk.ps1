@@ -78,7 +78,7 @@ try {
     Invoke-AndroidTool $aapt @('compile', '--dir', (Join-Path $source 'res'), '-o', $resources)
     Invoke-AndroidTool $aapt @('link', '-o', $unsigned, '-I', $android, '--manifest', $manifest,
         '--java', $generated, '--min-sdk-version', '26', '--target-sdk-version', '36',
-        '--version-code', '28', '--version-name', '2.4.0',
+        '--version-code', '29', '--version-name', '2.4.1',
         '-R', $resources, '--auto-add-overlay')
 
     $sources = Get-ChildItem -LiteralPath @((Join-Path $source 'java'), $generated) -Filter '*.java' -File -Recurse |

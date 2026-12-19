@@ -10,9 +10,9 @@
 
 完整版使用 UART1 连接 ML307A，TX 为 GPIO3，RX 为 GPIO4，模组使能为 GPIO5。两种裸板构建均保留 Wi-Fi 管理功能。运行中按 BOOT 切换 Wi-Fi，切换成功后保存状态。关闭 Wi-Fi 会同时关闭板载热点与局域网管理入口。
 
-## v2.4.0 固件
+## v2.4.1 固件
 
-三个板型的构建版本统一固定为 `v2.4.0`。早期同版本固件已有门锁核验，尚未加入空调联动。更新后可在管理页查看「解锁后自动开空调」选项。
+三个板型的构建版本统一固定为 `v2.4.1`。早期同版本固件已有门锁核验，尚未加入空调联动。更新后可在管理页查看「解锁后自动开空调」选项。
 
 ### 解锁后自动开空调
 
@@ -112,7 +112,7 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D 
 
 ## USB 串口配网协议
 
-实现见 [main/usb_provision.c](main/usb_provision.c)。接原生 USB Serial/JTAG，主机串口设置为 115200、8N1。每行一条命令，以 LF 结束，兼容 CRLF。读取时按前缀过滤普通日志，`QCBY_RESP ` 后接响应 JSON，`QCBY_EVENT ` 后接异步事件 JSON。
+实现见 [main/usb_provision.c](main/usb_provision.c)。同时监听原生 USB Serial/JTAG 与 UART0（默认 ROM 下载引脚，不影响 4G 模组 UART1），主机串口设置为 115200、8N1，双 Type-C 板子刷完无需换线即可配网。每行一条命令，以 LF 结束，兼容 CRLF。读取时按前缀过滤普通日志，`QCBY_RESP ` 后接响应 JSON，`QCBY_EVENT ` 后接异步事件 JSON。
 
 | 命令 | 响应与用途 |
 | --- | --- |
@@ -144,4 +144,4 @@ idf.py -C firmware/pppos-probe -B build/vehicle-ble-s3 -D IDF_TARGET=esp32s3 -D 
 
 老钥匙已内置实时模幂与 CRC-32 会话密钥派生算法，并保持既有 app0/app1 分区偏移不变，已刷旧版固件的设备可直接通过网页 OTA 无损升级。
 
-在管理页「设置 → 固件升级 (OTA)」上传同板型的应用镜像（或 Release 中的 ota-*-v2.4.0.bin）。升级写入备用槽，校验后重启切换，保留共用的 NVS。重连后可通过 `GET /api/status` 的 `firmware.partition` 和 `firmware.nextPartition` 核对当前槽与备用槽。
+在管理页「设置 → 固件升级 (OTA)」上传同板型的应用镜像（或 Release 中的 ota-*-v2.4.1.bin）。升级写入备用槽，校验后重启切换，保留共用的 NVS。重连后可通过 `GET /api/status` 的 `firmware.partition` 和 `firmware.nextPartition` 核对当前槽与备用槽。

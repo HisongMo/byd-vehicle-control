@@ -1,10 +1,11 @@
-# 比亚迪无感控车套件 v2.4.0
+# 比亚迪无感控车套件 v2.4.1
 
-可从 [GitHub Releases](https://github.com/Ling-G/byd-vehicle-control/releases) 直接下载 `vehicle-control.apk`（安卓手机 OTG 一体化刷机 + 配网 + 写钥匙）、`QCBY-ESP32-Flasher.exe`（Windows 单文件刷机助手）和独立网页 OTA 升级包（`ota-*-v2.4.0.bin`）。请使用同一版本的 `SHA256SUMS.txt` 校验文件。
+可从 [GitHub Releases](https://github.com/Ling-G/byd-vehicle-control/releases) 直接下载 `vehicle-control.apk`（安卓手机 OTG 一体化刷机 + 配网 + 写钥匙）、`QCBY-ESP32-Flasher.exe`（Windows 单文件刷机助手）和独立网页 OTA 升级包（`ota-*-v2.4.1.bin`）。请使用同一版本的 `SHA256SUMS.txt` 校验文件。
 
 公开版 4G 固件的 `CONFIG_QCBY_GATEWAY_URL` 默认为 `https://gateway.example.com/byd`（占位地址）。使用 4G 兜底前，请在 ESP-IDF menuconfig 的 `QCBY board application` 中设置自建网关的 HTTPS 地址（末尾不加斜杠），重新编译并刷入固件。纯蓝牙版无需配置网关。
 
-## v2.4.0 核心特性
+## v2.4.1 核心特性
+- **原生 USB + UART0 双口免换线配网与串口诊断（v2.4.1 新增）**：固件同时启用原生 USB-Serial/JTAG 与 UART0（115200 8N1），双 Type-C 开发板插在 CH340/CP2102/FTDI 口刷完即可直接配 Wi-Fi、无需拔线换口；Windows 助手新增串口启动故障自动诊断与文件版本属性，Android App 新增写完钥匙后的「带上开发板去车旁测试」三步引导页。
 - **纯蓝牙门锁实时核验**：总览新增「车门锁」与「读取锁态」（监听约 6 秒不发送控车指令）；手动/自动解锁与锁车收到 `E5/01` 回执后，在原连接上继续核对最多约 3.2 秒的连续一致锁态（`0xD2` 订阅 / `0x32` 解码），确认相符即标记 `confirmed`，仍相反则明确提示「仍然锁定 / 仍未锁定」，且自动锁车核验未锁时自动跳过后续关窗。
 - **靠近自动解锁后「自动开空调」联动**：在「蓝牙 → 自动化设置」新增「解锁后自动开空调」（默认关闭），仅在靠近自动解锁收到成功回执（且未明确仍锁定）时在同一条已鉴权连接上尝试一次 `0x03` 开空调，失败不重发。
 - **原子钥匙存储与跨端写入校验**：固件写入钥匙前自动落盘备份并在写完后逐字节读回核对、断电重启自动回滚恢复；Android 与 Windows 刷机助手支持沿用板上同一车机的地址类型与预连开关、每次写入带随机编号与 HMAC-SHA256 校验、回包丢失只查状态不重复写入。
@@ -18,13 +19,13 @@
 准备 Android 8.0+ 手机、支持数据传输的 Type-C / OTG 数据线、ESP32-C3 或 ESP32-S3 开发板，以及装有比亚迪官方 App 的手机：
 1. 安装 `vehicle-control.apk`，在「USB 刷机与配网」页插入开发板（**双 Type-C 口的 ESP32-S3 建议优先插标有 `USB` 的原生接口**），点击「检测芯片」。
 2. 选择对应内置固件方案一键刷入并自动 MD5 校验（默认保留旧配置 NVS）。
-3. 刷完重启后通过 USB 选择 2.4 GHz Wi-Fi 配网（如前面刷机插在 `UART/COM` 口，按页面提示换插到标有 `USB` 的 Type-C 口再点「重新连接 USB」即可）。
+3. 刷完重启后通过 USB 选择 2.4 GHz Wi-Fi 配网（双口固件支持原生 USB 和 UART/COM 口直接配网，无需换线）。
 4. 切换到「扫码写钥匙」页，生成比亚迪 Watch 授权二维码并用比亚迪官方 App 扫码，自动识别老钥匙或新钥匙并一键推送到开发板。
 
 ### 方式二：Windows 电脑助手（兼容 Android / iOS 手机）
 准备 Windows 10/11 x64 电脑、USB 数据线和装有比亚迪官方 App 的手机（**Android 和 iOS 都能直接扫电脑屏幕上的二维码**）：
 1. 双击单文件 `QCBY-ESP32-Flasher.exe`，连接开发板原生 USB 接口并识别 ESP32-C3 或 ESP32-S3。
-2. 选择方案（`c3-4g-ble` / `c3-bleonly` / `s3-bleonly`）一键刷入（默认保留 NVS；已有旧版板子也可直接在网页后台上传 `ota-*-v2.4.0.bin` 完成 OTA 升级）。
+2. 选择方案（`c3-4g-ble` / `c3-bleonly` / `s3-bleonly`）一键刷入（默认保留 NVS；已有旧版板子也可直接在网页后台上传 `ota-*-v2.4.1.bin` 完成 OTA 升级）。
 3. 通过 USB 写入 2.4 GHz Wi-Fi 并查看局域网管理后台地址、用户名 `admin`、局域网访问口令与板载热点 `QCBY-XXXXXX` 密码。
 4. 在第 5 步生成 BYD Watch 授权二维码，用比亚迪官方 App 扫码，自动识别老钥匙（Legacy）或新钥匙（DK）并通过跨端校验一键写入开发板。
 
@@ -34,8 +35,8 @@
 
 | 模块 | 用途 |
 | --- | --- |
-| [app/](app/) | 「车控配网助手」`v2.4.0`（Android 8.0+）。支持 USB OTG 直刷 ESP32-C3/S3（内置 3 套最新固件 + 标准 4 分区 ZIP 导入）、USB 串口配网，以及 Watch 扫码自动识别老钥匙（Legacy）/ 新钥匙（DK）、AndroidKeyStore AES-GCM 本地加密缓存与跨端校验写入。仅声明 `android.permission.INTERNET`（USB Host 为可选硬件特性）。 |
-| [pc-flasher/](pc-flasher/) | Windows x64 单文件刷机助手 `v2.4.0`。内置 3 套最新固件（12 个分区镜像）、USB 配网及基于 Unicorn 的 ARM64 Watch 扫码（自动识别老钥匙/新钥匙 DK）与跨端校验写入功能。运行免装 Python 和 ESP-IDF。 |
+| [app/](app/) | 「车控配网助手」`v2.4.1`（Android 8.0+）。支持 USB OTG 直刷 ESP32-C3/S3（内置 3 套最新固件 + 标准 4 分区 ZIP 导入）、USB 串口配网，以及 Watch 扫码自动识别老钥匙（Legacy）/ 新钥匙（DK）、AndroidKeyStore AES-GCM 本地加密缓存与跨端校验写入。仅声明 `android.permission.INTERNET`（USB Host 为可选硬件特性）。 |
+| [pc-flasher/](pc-flasher/) | Windows x64 单文件刷机助手 `v2.4.1`。内置 3 套最新固件（12 个分区镜像）、USB 配网及基于 Unicorn 的 ARM64 Watch 扫码（自动识别老钥匙/新钥匙 DK）与跨端校验写入功能。运行免装 Python 和 ESP-IDF。 |
 | [firmware/pppos-probe/](firmware/pppos-probe/README.md) | 三种板型均内置 BYD Legacy + DK 双协议蓝牙直控、纯蓝牙门锁核验、解锁后自动开空调、原子钥匙存储、远距预连、纯蓝牙自动熄火/关窗、车旁失联兜底锁车、最多 4 台多设备绑定、iOS HID `0x1812` 配对和 USB 配网。BOOT 控制 Wi-Fi，C3 用 GPIO9，S3 用 GPIO0。4 MB 双槽 Web OTA 保持既有分区布局并保留 NVS。仅 ML307A 版支持 4G 兜底。 |
 | [gateway/](gateway/) | Java 17 独立 4G 兜底网关。源码和资源均在 `gateway/src/main/`，构建不依赖 Android 工程。 |
 

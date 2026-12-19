@@ -421,6 +421,28 @@ object UsbFlasherUnitTest {
         val start = timer.now
         expect<FlasherError>("截断") { reader.readFrame(333) }
         check(timer.now - start == 333L)
+
+        val bridge = board.copy(vendorId = 0x1a86, productId = 0x7523, driverKind = UsbDriverKind.CH34X)
+        var opens = 0
+        var probes = 0
+        val uart = object : SerialDeviceProvider {
+            override fun listDevices() = listOf(bridge)
+            override fun open(device: UsbDeviceDescriptor, baudRate: Int): SerialConnection {
+                check(baudRate == 115200 && device == bridge)
+                opens++
+                return FakeLineSerial(device, timer) { line ->
+                    check(line == "QCBY_HELLO\n")
+                    when (++probes) {
+                        1, 2 -> "boot\r\n"
+                        3 -> "QCBY_RESP {\"cmd\":\"hel"
+                        else -> "lo\",\"chip\":\"esp32s3\",\"transport\":\"uart0\"}\r\n"
+                    }
+                }
+            }
+        }
+        val viaUart = UsbProvisionClient(uart, timer::now, timer::advance)
+            .hello(PortAnchor(bridge.id, listOf(bridge)))
+        check(viaUart.chip == "esp32s3" && opens == 1 && probes == 4)
         check(reader.readFrame(100) == null)
 
         // 2. Wi-Fi encoding & admin URL validation

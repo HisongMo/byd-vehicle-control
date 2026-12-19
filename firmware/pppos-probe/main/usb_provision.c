@@ -8,7 +8,9 @@
 
 #include "byd_legacy_table.h"
 #include "cJSON.h"
+#include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
+#include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -16,6 +18,7 @@
 #include "local_wifi.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
+#include "soc/uart_pins.h"
 #include "usb_provision.h"
 #include "vehicle_status.h"
 
@@ -57,13 +60,43 @@ typedef struct {
     };
 } usb_event_t;
 
+typedef enum { PORT_NONE, PORT_USB, PORT_UART0 } provision_port_t;
+
+typedef struct {
+    char line[COMMAND_BUFFER_SIZE];
+    size_t length;
+    bool invalid;
+} command_input_t;
+
 static QueueHandle_t events;
 static QueueHandle_t scan_results;
-static bool scan_pending;
+// Only console_worker touches the owners. Wi-Fi callbacks enqueue one terminal
+// result per accepted operation. A concurrent HELLO cannot redirect that result.
+static provision_port_t scan_owner;
+static provision_port_t join_owner;
+static bool uart_ready;
+
+static bool start_uart0(void)
+{
+    if (uart_is_driver_installed(UART_NUM_0)) return false;
+    const uart_config_t config = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    // Use the chip's ROM download pins. UART1 belongs to ML307A on 4G boards.
+    if (uart_param_config(UART_NUM_0, &config) != ESP_OK ||
+        uart_set_pin(UART_NUM_0, U0TXD_GPIO_NUM, U0RXD_GPIO_NUM,
+                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) return false;
+    return uart_driver_install(UART_NUM_0, 1024, 512, 0, NULL, 0) == ESP_OK;
+}
 
 void usb_provision_init(void)
 {
-    events = xQueueCreate(8, sizeof(usb_event_t));
+    events = xQueueCreate(1, sizeof(usb_event_t));
     scan_results = xQueueCreate(1, sizeof(usb_event_t));
     ESP_ERROR_CHECK(events && scan_results ? ESP_OK : ESP_ERR_NO_MEM);
 }
@@ -90,7 +123,7 @@ void usb_provision_scan_done(esp_err_t error, wifi_ap_record_t *records, uint16_
     if (xQueueSend(scan_results, &event, 0) != pdTRUE) free(records);
 }
 
-static void send_json(const char *prefix, cJSON *json, size_t capacity)
+static void send_json(provision_port_t port, const char *prefix, cJSON *json, size_t capacity)
 {
     // Write a complete record in one VFS call so ordinary console logs cannot split it.
     size_t prefix_len = strlen(prefix);
@@ -100,7 +133,12 @@ static void send_json(const char *prefix, cJSON *json, size_t capacity)
         memcpy(line, prefix, prefix_len);
         size_t len = strlen(line);
         line[len] = '\n';
-        (void)write(STDOUT_FILENO, line, len + 1);
+        if (port == PORT_UART0 && uart_ready) {
+            (void)uart_write_bytes(UART_NUM_0, line, len + 1);
+        } else if (port == PORT_USB) {
+            (void)write(STDOUT_FILENO, line, len + 1);
+        }
+        mbedtls_platform_zeroize(line, len + 1);
     }
     free(line);
     cJSON_Delete(json);
@@ -116,12 +154,12 @@ static cJSON *new_response(const char *command)
     return json;
 }
 
-static void respond_error(const char *command, const char *error)
+static void respond_error(provision_port_t port, const char *command, const char *error)
 {
     cJSON *json = new_response(command);
     cJSON_AddBoolToObject(json, "ok", false);
     cJSON_AddStringToObject(json, "error", error);
-    send_json(RESPONSE_PREFIX, json, 192);
+    send_json(port, RESPONSE_PREFIX, json, 192);
 }
 
 static void add_ssid(cJSON *json, const char *key, const char *ssid)
@@ -167,7 +205,7 @@ static void add_lan_address(cJSON *json, esp_ip4_addr_t address)
     cJSON_AddStringToObject(json, "url", url);
 }
 
-static void respond_network(bool hello)
+static void respond_network(provision_port_t port, bool hello)
 {
     cJSON *json = new_response(hello ? "hello" : "net_info");
     if (hello) {
@@ -175,6 +213,8 @@ static void respond_network(bool hello)
         byd_legacy_config_status_t legacy;
         byd_legacy_get_config(&legacy);
         cJSON_AddStringToObject(json, "chip", CONFIG_IDF_TARGET);
+        cJSON_AddStringToObject(json, "transport", port == PORT_UART0 ? "uart0" : "usb_serial_jtag");
+        cJSON_AddBoolToObject(json, "uart0Ready", uart_ready);
 #if CONFIG_QCBY_ENABLE_4G_MODEM
         cJSON_AddBoolToObject(json, "has4g", true);
 #else
@@ -196,7 +236,7 @@ static void respond_network(bool hello)
     cJSON_AddStringToObject(json, "apIp", ADMIN_IP);
     cJSON_AddStringToObject(json, "lanCode", local_wifi_lan_code());
     // A 32-byte station SSID can occupy up to 192 bytes after JSON escaping.
-    send_json(RESPONSE_PREFIX, json, 640);
+    send_json(port, RESPONSE_PREFIX, json, 704);
 }
 
 static int strongest_first(const void *first, const void *second)
@@ -205,16 +245,16 @@ static int strongest_first(const void *first, const void *second)
     return (int)b->rssi - (int)a->rssi;
 }
 
-static void respond_scan(const usb_event_t *event)
+static void respond_scan(provision_port_t port, const usb_event_t *event)
 {
     wifi_ap_record_t *records = event->scan.records;
     size_t count = event->scan.count;
     if (event->scan.error != ESP_OK) {
-        respond_error("wifi_scan", esp_err_to_name(event->scan.error));
+        respond_error(port, "wifi_scan", esp_err_to_name(event->scan.error));
         free(records);
         return;
     }
-    qsort(records, count, sizeof(*records), strongest_first);
+    if (count > 1) qsort(records, count, sizeof(*records), strongest_first);
     cJSON *json = new_response("wifi_scan");
     cJSON_AddBoolToObject(json, "ok", true);
     cJSON *aps = cJSON_AddArrayToObject(json, "aps");
@@ -238,10 +278,10 @@ static void respond_scan(const usb_event_t *event)
         ++accepted;
     }
     free(records);
-    send_json(RESPONSE_PREFIX, json, 4096);
+    send_json(port, RESPONSE_PREFIX, json, 4096);
 }
 
-static void send_event(const usb_event_t *event)
+static void send_event(provision_port_t port, const usb_event_t *event)
 {
     cJSON *json = cJSON_CreateObject();
     if (event->type == USB_LAN_READY) {
@@ -255,7 +295,7 @@ static void send_event(const usb_event_t *event)
         cJSON_AddStringToObject(json, "event", "wifi_fail");
         cJSON_AddStringToObject(json, "reason", event->reason);
     }
-    send_json(EVENT_PREFIX, json, 512);
+    send_json(port, EVENT_PREFIX, json, 512);
 }
 
 static bool decode_credential(const char *base64, char *out, size_t max, size_t *length)
@@ -268,7 +308,7 @@ static bool decode_credential(const char *base64, char *out, size_t max, size_t 
     return true;
 }
 
-static void set_wifi(char *args)
+static void set_wifi(provision_port_t port, char *args)
 {
     char *state;
     char *ssid = strtok_r(args, " \t", &state);
@@ -283,73 +323,96 @@ static void set_wifi(char *args)
     esp_err_t error = valid ? local_wifi_apply_usb(&settings) : ESP_ERR_INVALID_ARG;
     mbedtls_platform_zeroize(&settings, sizeof(settings));
     if (error != ESP_OK) {
-        respond_error("wifi_set", valid ? esp_err_to_name(error) : "invalid_credentials");
+        respond_error(port, "wifi_set", valid ? esp_err_to_name(error) : "invalid_credentials");
         return;
     }
+    join_owner = port;
     cJSON *json = new_response("wifi_set");
     cJSON_AddBoolToObject(json, "ok", true);
     cJSON_AddBoolToObject(json, "connecting", true);
-    send_json(RESPONSE_PREFIX, json, 192);
+    send_json(port, RESPONSE_PREFIX, json, 192);
 }
 
-static void handle_line(char *line, bool invalid)
+static void handle_line(provision_port_t port, char *line, bool invalid)
 {
     const size_t set_len = sizeof(WIFI_SET_COMMAND) - 1;
     bool wifi_set = strncmp(line, WIFI_SET_COMMAND, set_len) == 0 &&
                     (line[set_len] == ' ' || line[set_len] == '\t' || !line[set_len]);
+    bool busy = join_owner != PORT_NONE || scan_owner != PORT_NONE;
     if (invalid) {
-        if (wifi_set) respond_error("wifi_set", "invalid_credentials");
+        if (wifi_set) respond_error(port, "wifi_set", "invalid_credentials");
     } else if (wifi_set) {
-        set_wifi(line + set_len);
+        if (busy) respond_error(port, "wifi_set", "busy");
+        else set_wifi(port, line + set_len);
     } else if (strcmp(line, "QCBY_HELLO") == 0) {
-        respond_network(true);
+        respond_network(port, true);
     } else if (strcmp(line, "QCBY_NET_INFO") == 0) {
-        respond_network(false);
+        respond_network(port, false);
     } else if (strcmp(line, "QCBY_WIFI_SCAN") == 0) {
-        esp_err_t error = scan_pending ? ESP_ERR_INVALID_STATE : local_wifi_request_scan();
-        if (error == ESP_OK) scan_pending = true;
-        else respond_error("wifi_scan", esp_err_to_name(error));
+        if (busy) {
+            respond_error(port, "wifi_scan", "busy");
+            return;
+        }
+        esp_err_t error = local_wifi_request_scan();
+        if (error == ESP_OK) scan_owner = port;
+        else respond_error(port, "wifi_scan", esp_err_to_name(error));
 #if CONFIG_QCBY_ENABLE_4G_MODEM
-    } else {
+    } else if (port == PORT_USB) {
         vehicle_console_handle_legacy(line);
 #endif
     }
 }
 
+static void feed_input(provision_port_t port, command_input_t *input, const unsigned char *bytes, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        unsigned char byte = bytes[i];
+        if (byte == '\r') continue;
+        if (byte == '\n') {
+            handle_line(port, input->line, input->invalid);
+            mbedtls_platform_zeroize(input, sizeof(*input));
+        } else if (!byte || input->length == sizeof(input->line) - 1) {
+            input->invalid = true;
+        } else if (!input->invalid) {
+            input->line[input->length++] = (char)byte;
+        }
+    }
+}
+
+static void dispatch_results(void)
+{
+    usb_event_t event;
+    if (xQueueReceive(events, &event, 0) == pdTRUE) {
+        if (join_owner != PORT_NONE) send_event(join_owner, &event);
+        join_owner = PORT_NONE;
+    }
+    if (xQueueReceive(scan_results, &event, 0) == pdTRUE) {
+        if (scan_owner != PORT_NONE) respond_scan(scan_owner, &event);
+        else free(event.scan.records);
+        scan_owner = PORT_NONE;
+    }
+}
+
 static void console_worker(void *arg)
 {
-    char line[COMMAND_BUFFER_SIZE] = {0};
-    unsigned char bytes[64];
-    size_t length = 0;
-    bool invalid = false;
+    static command_input_t usb, uart;
+    unsigned char bytes[COMMAND_BUFFER_SIZE];
+    uart_ready = start_uart0();
+    if (!uart_ready) ESP_LOGW("provision", "UART0 unavailable, keeping native USB active");
     for (;;) {
         local_wifi_expire_usb();
-        usb_event_t event;
-        while (xQueueReceive(events, &event, 0) == pdTRUE) send_event(&event);
-        if (xQueueReceive(scan_results, &event, 0) == pdTRUE) {
-            scan_pending = false;
-            respond_scan(&event);
-        }
+        dispatch_results();
+        // Bounded reads give both transports a turn without a second worker.
         int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), pdMS_TO_TICKS(50));
 #if CONFIG_QCBY_ENABLE_4G_MODEM
-        if (count == 0 && length == 1 && !invalid && vehicle_console_handle_shortcut(line[0])) {
-            line[0] = '\0';
-            length = 0;
+        if (count == 0 && usb.length == 1 && !usb.invalid && vehicle_console_handle_shortcut(usb.line[0])) {
+            mbedtls_platform_zeroize(&usb, sizeof(usb));
         }
 #endif
-        for (int i = 0; i < count; ++i) {
-            unsigned char byte = bytes[i];
-            if (byte == '\r') continue;
-            if (byte == '\n') {
-                handle_line(line, invalid);
-                mbedtls_platform_zeroize(line, sizeof(line));
-                length = 0;
-                invalid = false;
-            } else if (!byte || length == sizeof(line) - 1) {
-                invalid = true;
-            } else if (!invalid) {
-                line[length++] = (char)byte;
-            }
+        feed_input(PORT_USB, &usb, bytes, count);
+        if (uart_ready) {
+            count = uart_read_bytes(UART_NUM_0, bytes, sizeof(bytes), 0);
+            feed_input(PORT_UART0, &uart, bytes, count);
         }
         mbedtls_platform_zeroize(bytes, sizeof(bytes));
     }

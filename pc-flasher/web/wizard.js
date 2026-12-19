@@ -35,9 +35,9 @@ function updateControls() {
   const locked = state.busy || state.closed || !state.token;
   const selected = !!$("ports").value;
   for (const id of ["ports", "refresh", "shutdown", "seed", "erase", "skip-flash", "back-flash",
-    "back-wifi", "retry-usb", "open-online", "online-to-qr", "copy-online-code", "scan", "write-wifi",
+    "back-wifi", "retry-usb", "wifi-port", "refresh-usb", "open-online", "online-to-qr", "copy-online-code", "scan", "write-wifi",
     "open-admin", "back-done", "goto-qr", "goto-qr-direct", "qr-start", "qr-cancel", "push-key",
-    "back-qr", "copy-user", "key-family", "test-dk-auth"]) {
+    "back-qr", "copy-user", "key-family", "back-to-key"]) {
     if ($(id)) $(id).disabled = locked;
   }
   for (const id of ["detect", "skip-connect"]) $(id).disabled = locked || !selected;
@@ -64,10 +64,13 @@ async function run(action) {
 }
 
 function step(number) {
+  if (state.step === 6 && number !== 6) showDevice();
   state.step = number;
+  document.body.classList.toggle("finished", number === 6);
   for (const item of document.querySelectorAll("[data-index]")) {
     const index = Number(item.dataset.index);
-    const done = index < number && (index !== 2 || state.flashed);
+    const skippedSetup = number >= 5 && !state.fromStep4 && index < 5;
+    const done = !skippedSetup && index < number && (index !== 2 || state.flashed);
     item.classList.toggle("done", done);
     item.querySelector(".step-index").textContent = done ? "✓" : index;
     if (index === number) item.setAttribute("aria-current", "step");
@@ -98,7 +101,7 @@ async function refreshPorts(tryDetection) {
     const {ports} = await api("ports");
     if (state.step !== 1 || state.closed) return;
     const ordered = [...ports].sort((a, b) => portPriority(b) - portPriority(a));
-    const native = ordered.filter(port => port.vid === 0x303a);
+    const native = ordered.filter(port => port.nativeUsb);
     const likely = ordered.filter(port => port.likelyEsp);
     autoPort = native.length === 1 ? native[0].device : likely.length === 1 ? likely[0].device : "";
     const preferred = $("ports").value || state.port;
@@ -107,10 +110,7 @@ async function refreshPorts(tryDetection) {
     if (state.portSignature !== signature) {
       state.portSignature = signature;
       $("ports").replaceChildren(new Option(ordered.length ? "请选择串口" : "未找到串口", ""));
-      for (const port of ordered) {
-        const hint = port.vid === 0x303a ? " · Espressif USB" : port.likelyEsp ? " · USB 串口" : "";
-        $("ports").add(new Option(`${port.device} — ${port.description || "串口"}${hint}`, port.device));
-      }
+      for (const port of ordered) $("ports").add(portOption(port));
       $("ports").value = current;
       for (const attempted of state.autoTried) {
         if (!ordered.some(port => port.device === attempted)) state.autoTried.delete(attempted);
@@ -127,7 +127,27 @@ async function refreshPorts(tryDetection) {
 }
 
 function portPriority(port) {
-  return port.vid === 0x303a ? 2 : Number(port.likelyEsp);
+  return port.nativeUsb ? 3 : port.vid === 0x303a ? 2 : Number(port.likelyEsp);
+}
+
+function portOption(port) {
+  const hint = port.nativeUsb ? " · 原生 USB" : port.usbBridge ? " · USB 转串口（UART）" : "";
+  return new Option(`${port.device}${hint} — ${port.description || "串口"}`, port.device);
+}
+
+async function refreshWifiPorts(showResult = false) {
+  const field = $("wifi-port");
+  field.replaceChildren(new Option(`重试原开发板（${state.port}）`, ""));
+  const {ports} = await api("ports");
+  for (const port of ports.sort((a, b) => portPriority(b) - portPriority(a))) {
+    // Never silently redirect setup to another board, even if it is the only one.
+    field.add(portOption(port));
+  }
+  if (showResult) {
+    const count = ports.filter(port => port.nativeUsb || port.usbBridge).length;
+    message(count ? `检测到 ${count} 个原生 USB 或 UART 转串口，请选择目标开发板对应的端口。`
+                  : "未识别到原生 USB 或 UART 转串口。请检查数据线和驱动，等开发板启动后再刷新。", !count);
+  }
 }
 
 async function detect() {
@@ -206,30 +226,42 @@ async function flash() {
   }
 }
 
-async function startWifi() {
+async function startWifi(selectedPort = "") {
+  if (selectedPort) {
+    state.port = selectedPort;
+    state.chip = "";
+    showDevice();
+  }
   step(3);
+  state.board = null;
   showHotspot("wifi", null);
   $("already-online").hidden = true;
   $("wifi-fields").hidden = true;
-  $("retry-usb").hidden = true;
-  $("usb-message").textContent = "正在等待开发板的 USB 配网服务…";
+  $("usb-recovery").hidden = true;
+  $("usb-message").textContent = (state.flashed ? "固件写入和校验已完成。" : "") + "正在等待开发板的 USB 配网服务…";
   $("usb-status").textContent = "等待 USB";
   $("usb-status").classList.remove("verified");
   try {
-    state.board = await api("usb/hello", {port: state.port, waitSeconds: 15});
+    state.board = await api("usb/hello", {port: state.port, waitSeconds: 15, reselect: !!selectedPort});
   } catch (error) {
-    $("usb-message").textContent = "请确认数据线接在开发板的 USB-Serial/JTAG 接口。可短按 RESET，或返回选择重新出现的串口。";
-    $("retry-usb").hidden = false;
+    $("usb-status").textContent = "握手未完成";
+    $("usb-message").textContent = (state.flashed ? "固件已写入并校验，无需重刷。" : "") +
+      "尚未写入 Wi-Fi 设置。换口后请刷新并选择新串口，再点「重新连接 USB」。";
+    $("usb-recovery").hidden = false;
+    try { await refreshWifiPorts(); } catch { /* Keep the original handshake diagnosis. */ }
     throw error;
   }
   state.port = state.board.port;
   state.chip = state.board.chip;
   state.ssid = state.board.staSsid || "";
   showDevice();
-  $("usb-status").textContent = `${state.port} 已连接`;
+  const via = state.board.transport === "uart0" ? " · UART0" :
+    state.board.transport === "usb_serial_jtag" ? " · 原生 USB" : "";
+  $("usb-status").textContent = `${state.port}${via} 已连接`;
   $("usb-status").classList.add("verified");
   showHotspot("wifi", state.board);
-  $("usb-message").textContent = "请选择或输入开发板要连接的网络。";
+  $("usb-message").textContent = (state.board.uart0Ready === false ? "UART0 初始化失败，当前可用原生 USB 配网。" : "") +
+    "请选择或输入开发板要连接的网络。";
   const online = state.board.staConnected && state.board.url;
   $("already-online").hidden = !online;
   $("online-url").textContent = online ? `${state.board.url}${state.board.staSsid ? `（Wi-Fi：${state.board.staSsid}）` : ""}` : "";
@@ -356,11 +388,29 @@ function openQrStep(fromStep4) {
 }
 
 function clearPushResult() {
-  $("push-result").hidden = true;
-  $("dk-followup").hidden = true;
-  $("dk-test-result").hidden = true;
-  $("open-dk-admin").removeAttribute("href");
-  state.dkBoard = null;
+  $("write-error").hidden = true;
+  $("push-result").textContent = "";
+  $("open-key-admin").removeAttribute("href");
+  $("admin-hint").textContent = "";
+}
+
+function showKeyCompletion(res, board, dk) {
+  // Only the server's verified read-back can complete the wizard.
+  if (res?.ok !== true || res.active !== true || res.ready !== true ||
+      (dk ? res.keyFamily !== "dk" || res.configured !== true : res.keyFamily && res.keyFamily !== "legacy")) {
+    throw new Error("尚未确认钥匙已启用，请到开发板管理页核对当前配置。");
+  }
+  const address = res.carAddrType === 1 ? "Random" : "Public";
+  const detail = dk ? `新钥匙（DK） · 槽位 ${res.keySlot}` :
+    `老钥匙（Legacy） · ${res.mode === "ble_only" ? "仅蓝牙" : "蓝牙优先"}`;
+  $("push-result").textContent = `已写入并核对 · ${detail} · ${address}`;
+  $("open-key-admin").href = `http://${board.ip}/`;
+  $("admin-hint").textContent = board.ip === "192.168.4.1" ?
+    "请保持连接开发板热点。管理页地址为 192.168.4.1。" :
+    `当前管理地址为 ${board.ip}，需与开发板在同一局域网。到车旁前请记好热点密码。`;
+  $("device-summary").textContent = `已核对开发板 · ${board.ip}`;
+  step(6);
+  window.scrollTo(0, 0);
 }
 
 function showKeyFamily(family) {
@@ -524,11 +574,7 @@ async function pushKey() {
       protocol: material?.protocol ?? 1,
       expireTime: material?.expireTime ?? null,
     });
-    $("push-result").textContent = `DK 已保存并核对，已启用 · 槽位 ${res.keySlot} · ${res.carAddrType === 1 ? "Random" : "Public"}。尚未测试本次车机鉴权，未发送控车指令。`;
-    $("push-result").hidden = false;
-    state.dkBoard = {ip, lanCode};
-    $("open-dk-admin").href = `http://${ip}/`;
-    $("dk-followup").hidden = false;
+    showKeyCompletion(res, {ip, lanCode}, true);
     return;
   }
   const res = await api("board/push-key", {
@@ -540,29 +586,7 @@ async function pushKey() {
     password28Hex: $("key-pwd").value.trim(),
     bleOnly: $("key-ble-only").checked,
   });
-  const box = $("push-result");
-  box.textContent = `老钥匙已保存并核对，已启用 · ${res.carAddrType === 1 ? "Random" : "Public"} · ${res.mode === "ble_only" ? "仅蓝牙" : "蓝牙优先"}。尚未测试车机鉴权，未发送控车指令。`;
-  box.hidden = false;
-}
-
-async function testDkAuth() {
-  const board = state.dkBoard;
-  if (!board) return;
-  const result = $("dk-test-result");
-  result.classList.remove("error");
-  result.textContent = "正在测试新钥匙鉴权…";
-  result.hidden = false;
-  try {
-    const res = await api("board/test-dk-auth", board);
-    const elapsed = Number.isFinite(res.elapsedMs) ? ` · ${res.elapsedMs} ms` : "";
-    const detail = [res.stage, res.message].filter(Boolean).join(" · ");
-    result.textContent = `${res.ok ? "新钥匙鉴权通过" : "新钥匙鉴权失败"}${detail ? `（${detail}${elapsed}）` : ""}`;
-    result.textContent += "。本次仅测试鉴权，未发送控车指令。";
-    result.classList.toggle("error", !res.ok);
-  } catch (error) {
-    result.textContent = error.message;
-    result.classList.add("error");
-  }
+  showKeyCompletion(res, {ip, lanCode}, false);
 }
 
 async function copyText(text, fallbackEl, label) {
@@ -598,12 +622,12 @@ async function back() {
 button("refresh", () => refreshPorts(false));
 button("detect", detect);
 button("skip-connect", () => {
-  state.port = $("ports").value;
-  state.autoTried.add(state.port);
-  return startWifi();
+  state.autoTried.add($("ports").value);
+  return startWifi($("ports").value);
 });
 button("skip-flash", startWifi);
-button("retry-usb", startWifi);
+button("refresh-usb", () => refreshWifiPorts(true));
+button("retry-usb", () => startWifi($("wifi-port").value));
 button("flash", flash);
 button("scan", scan);
 for (const id of ["back-flash", "back-wifi", "back-done"]) button(id, back);
@@ -637,7 +661,11 @@ button("goto-qr", () => openQrStep(true));
 button("goto-qr-direct", () => openQrStep(false));
 button("qr-start", startQr);
 button("qr-cancel", cancelQr);
-button("test-dk-auth", testDkAuth);
+button("back-to-key", () => {
+  clearPushResult();
+  step(5);
+  $("key-heading").scrollIntoView({block: "start"});
+});
 button("copy-qr-diagnostics", () => copyText($("qr-diagnostics-json").textContent, $("qr-diagnostics-json"), "脱敏诊断信息"));
 button("back-qr", async () => {
   await cancelQr();
@@ -667,7 +695,19 @@ $("show-board-code").addEventListener("click", () => {
   $("show-board-code").textContent = show ? "隐藏口令" : "显示口令";
   $("show-board-code").setAttribute("aria-pressed", show);
 });
-$("key-form").addEventListener("submit", event => { event.preventDefault(); run(pushKey); });
+$("key-form").addEventListener("submit", event => {
+  event.preventDefault();
+  run(async () => {
+    try {
+      await pushKey();
+    } catch (error) {
+      const box = $("write-error");
+      box.textContent = error.message;
+      box.hidden = false;
+      box.scrollIntoView({block: "nearest"});
+    }
+  });
+});
 button("shutdown", async () => {
   stopQrPoll();
   await api("shutdown", {});

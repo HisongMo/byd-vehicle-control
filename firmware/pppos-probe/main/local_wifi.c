@@ -287,8 +287,12 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
         sta_attempting = false;
         sync_ble_scan_locked();
         expire_usb_locked();
-        if (usb_attempt) finish_usb_locked(overlap ? "connect_failed" : NULL);
-        if (!overlap) usb_provision_lan_ready(event->ip_info.ip, view.ssid);
+        // Only a live serial provision request owns a LAN result. Background
+        // reconnects must not emit access codes or complete a later request.
+        if (usb_attempt) {
+            if (!overlap) usb_provision_lan_ready(event->ip_info.ip, view.ssid);
+            finish_usb_locked(overlap ? "connect_failed" : NULL);
+        }
         xSemaphoreGive(mutex);
         if (overlap) {
             ESP_LOGW(TAG, "Router subnet overlaps the management hotspot");
