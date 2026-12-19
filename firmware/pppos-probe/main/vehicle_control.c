@@ -78,16 +78,21 @@ static void report_result(const vehicle_command_t *command, const char *channel,
 {
     const char *source = command->automatic.presence_session ? "自动" : "手动";
     char level = strcmp(state, "confirmed") == 0 ? 'I' : 'W';
-    // Keep the router warning in RAM when reporting a BLE failure.
-    if (level == 'W' && strcmp(channel, "ble") == 0) {
-        event_log_add("ctrl", level, "%s%s [ble] %s (%s)", source, action_label(command->action), state, reason);
-    } else if (strcmp(channel, "ble") == 0) {
+    if (strcmp(channel, "ble") == 0 && strcmp(state, "acknowledged") == 0) {
         byd_legacy_progress_t progress;
         byd_legacy_get_progress(&progress);
-        event_log_add_critical("ctrl", level, "%s%s [ble] %s (%s, %s=%d, %" PRId64 "ms)",
-                               source, action_label(command->action), state, reason,
-                               progress.preconn_hit ? "preconn" : "cached",
-                               progress.preconn_hit || progress.cached, progress.last_ms);
+        event_log_add_critical("ctrl", 'I', "%s%s [ble] 收到回执，门锁未核实 cmd=%02X status=01 %s %" PRId64 "ms",
+                               source, action_label(command->action),
+                               !strcmp(command->action, "unlock") ? BYD_CMD_UNLOCK : BYD_CMD_LOCK,
+                               progress.preconn_hit ? "预连" : "新连", progress.last_ms);
+    } else if (strcmp(channel, "ble") == 0 && (!strcmp(state, "confirmed") || !strcmp(state, "unconfirmed"))) {
+        bool wanted_unlock = strcmp(command->action, "unlock") == 0;
+        bool unlocked = !strcmp(state, "confirmed") ? wanted_unlock : !wanted_unlock;
+        const char *detail = unlocked ? "门锁核验 · 已解锁" : "门锁核验 · 已锁定";
+        event_log_add_critical("ctrl", level, "%s%s [ble] %s", source, action_label(command->action), detail);
+    } else if (strcmp(channel, "ble") == 0) {
+        // The executor has already persisted the error details.
+        event_log_add("ctrl", level, "%s%s [ble] %s (%s)", source, action_label(command->action), state, reason);
     } else {
         event_log_add_critical("ctrl", level, "%s%s [%s] %s (%s)", source, action_label(command->action),
                                channel[0] ? channel : "-", state, reason && reason[0] ? reason : "-");
@@ -136,7 +141,7 @@ static void route(const vehicle_command_t *command)
     const char *channel = "";
     if (attempt_ble) {
         channel = "ble";
-        local_admin_control_channel(channel);
+        local_admin_control_channel(channel, byd_key_family_name(family));
         local_admin_control_update("ble_running", "", true);
         uint8_t reject_code = 0;
         const ble_auto_request_t *automatic = command->automatic.presence_session ? &command->automatic : NULL;
@@ -150,9 +155,14 @@ static void route(const vehicle_command_t *command)
             byd_legacy_execute(cmd, automatic, command->action, &reason, &reject_code);
         switch (result) {
         case BLE_CTRL_OK:
-            // sequence_step already persisted the primary lock receipt.
-            if (sequence) local_admin_control_update("confirmed", reason, false);
-            else report_result(command, channel, "confirmed", reason);
+            // Received commands are never retried or routed to 4G, even if
+            // subsequent independent lock reports disagree with the receipt.
+            if (!strcmp(reason, "ble_status_confirmed"))
+                report_result(command, channel, "confirmed", reason);
+            else if (!strcmp(reason, "ble_status_mismatch"))
+                report_result(command, channel, "unconfirmed", reason);
+            else if (sequence) local_admin_control_update("acknowledged", reason, false);
+            else report_result(command, channel, "acknowledged", reason);
             return;
         case BLE_CTRL_TX_NO_ACK:
             report_result(command, channel, "unknown", reason);
@@ -296,7 +306,8 @@ static void interpret_response(int status, const char *json, bool submission)
         if (strcmp(state, "in_progress") == 0) {
             local_admin_control_update("in_progress", "", true);
         } else if (strcmp(state, "confirmed") == 0) {
-            finish("confirmed", reason);
+            if (strcmp(reason, "vehicle_status_confirmed") == 0) finish("confirmed", reason);
+            else finish("unconfirmed", "target_state_unconfirmed");
         } else if (strcmp(state, "blocked") == 0) {
             finish("blocked", reason);
         } else if (strcmp(state, "unconfirmed") == 0) {
@@ -346,7 +357,7 @@ bool vehicle_control_service(esp_netif_t *ppp)
             report_result(&tracking.command, "", "not_sent", cancel_reason);
             return false;
         }
-        local_admin_control_channel(tracking.channel);
+        local_admin_control_channel(tracking.channel, "");
         local_admin_control_update("submitting", "", true);
         if (strcmp(tracking.channel, "cloud_fallback") == 0) {
             event_log_add_critical("ctrl", 'I', "%s蓝牙未发送，转 4G 执行%s",

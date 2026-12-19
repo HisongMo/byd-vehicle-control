@@ -494,6 +494,21 @@ class WatchQrTests(unittest.TestCase):
         self.assertEqual(mat["ownerPhone"], "13800138000")
         self.assertEqual(mat["password28Hex"], "0123456789ABCDEF0123456789AB")
 
+    @staticmethod
+    def verified_legacy_board(mode, calls):
+        info = dict(keyStorageReady=True, keyWriteVersion=1, keyWriteId="", keyFamily="legacy")
+        saved = dict(ready=True, hasSeed=True, hasUid=True, hasPwd=True, pwdLen=14,
+                     mode=mode, carMac="AA:BB:CC:DD:EE:FF", active=True, carAddrType=0, preconnect=True)
+
+        def request(ip, path, lan_code, method="GET", body=None, content_type=None, timeout=15.0, write_check=None):
+            calls.append((ip, path, lan_code, method, body))
+            if path == "/api/legacy/config":
+                info["keyWriteId"] = write_check.split(".")[0]
+                return dict(info, ok=True, **saved)
+            return dict(info, activeKey="legacy", legacy=saved, firmware={"partition": "app0"})
+
+        return request
+
     def test_push_key_rejects_public_ip_and_formats_wire_body(self):
         import watch_qr
 
@@ -509,16 +524,7 @@ class WatchQrTests(unittest.TestCase):
 
         calls = []
 
-        def fake_board_request(ip, path, lan_code, method="GET", body=None, content_type=None, timeout=15.0):
-            calls.append((ip, path, lan_code, method, body))
-            if path == "/api/status" and len(calls) == 1:
-                return {"legacy": {"hasSeed": True, "ready": False}, "firmware": {"partition": "app0"}}
-            if path == "/api/legacy/config":
-                return {"ok": True}
-            return {
-                "legacy": {"hasSeed": True, "ready": True, "mode": "ble_only", "carMac": "AA:BB:CC:DD:EE:FF"},
-                "firmware": {"partition": "app0"},
-            }
+        fake_board_request = self.verified_legacy_board("ble_only", calls)
 
         with unittest.mock.patch.object(watch_qr, "_board_request", side_effect=fake_board_request):
             out = watch_qr.push_legacy_key_to_board(
@@ -547,12 +553,7 @@ class WatchQrTests(unittest.TestCase):
             t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             try:
-                def fake_board(ip, path, lan_code, method="GET", body=None, content_type=None, timeout=15.0):
-                    if path == "/api/status":
-                        return {"legacy": {"hasSeed": True, "ready": True, "mode": "ble_first", "carMac": "AA:BB:CC:DD:EE:FF"},
-                                "firmware": {"partition": "app0"}}
-                    return {"ok": True}
-
+                fake_board = self.verified_legacy_board("ble_first", [])
                 with unittest.mock.patch.object(watch_qr, "_board_request", side_effect=fake_board):
                     req = urllib.request.Request(
                         server.origin + "/api/board/push-key",

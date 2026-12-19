@@ -25,7 +25,7 @@ const char *byd_key_family_name(byd_key_family_t family);
 byd_legacy_mode_t byd_key_control_mode(byd_key_family_t family, byd_legacy_mode_t legacy_mode);
 esp_err_t byd_key_select(byd_key_family_t family);
 bool byd_ble_dk_open_key(byd_dk_key_t *out);
-esp_err_t byd_ble_dk_save(const cJSON *body);
+esp_err_t byd_ble_dk_save(const cJSON *body, const key_write_check_t *check);
 esp_err_t byd_ble_dk_set_car_addr_type(uint8_t addr_type);
 esp_err_t byd_ble_dk_clear(void);
 cJSON *byd_ble_dk_status(byd_key_family_t family);

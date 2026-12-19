@@ -15,14 +15,14 @@ try:
     from hardware import (EspTool, OperationError, PortAnchor, UsbSetup, available_ports,
                           describe_port, encode_wifi, open_admin)
     from watch_qr import (WatchQrSessionManager, _board_request, normalize_dk, normalize_dk_mac,
-                          parse_expire_ms, parse_uint, push_legacy_key_to_board)
+                          parse_expire_ms, parse_uint, push_dk_to_board, push_legacy_key_to_board)
 except ImportError as error:
     DEPENDENCY_ERROR = error
 else:
     DEPENDENCY_ERROR = None
 
 
-VERSION = "2.2.3"
+VERSION = "2.4.0"
 LAN_USER = "admin"
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -251,22 +251,31 @@ class Wizard:
         slot = parse_uint(body.get("keySlot"), 255)
         if slot is None:
             raise OperationError("请输入 0 至 255 的密钥槽位。")
-        addr_type = parse_uint(body.get("carAddrType", 0), 1)
+        addr_type = self.address_choice(body)
         if addr_type is None:
             raise OperationError("车机地址类型须为公开（0）或随机（1）。")
         protocol = parse_uint(body.get("protocol", 1), 255)
         if protocol is None:
             raise OperationError("新钥匙协议编号须为 0 至 255 的整数。")
-        payload = json.dumps({
-            "carMac": mac, "carAddrType": addr_type, "keySlot": slot, "dk": dk,
-            "protocol": protocol, "expireTime": parse_expire_ms(body.get("expireTime")), "activate": True,
-        }).encode("ascii")
-        result = self.dk_board_request(body, "/api/dk/config", payload, 15.0)
-        if (result.get("configured") is not True or result.get("ready") is not True
-                or result.get("active", True) is not True or result.get("keyFamily", "dk") != "dk"):
-            raise OperationError("开发板未确认新钥匙已写入并启用，请检查开发板状态。", 502)
-        return {"ok": True, "keyFamily": "dk", "configured": True, "ready": True,
-                "seedSkipped": True, "message": "新钥匙无需上传 bydseed.bin"}
+        ip, lan_code = body.get("ip", ""), body.get("lanCode", "")
+        if not isinstance(ip, str) or not isinstance(lan_code, str):
+            raise OperationError("请检查开发板地址和局域网访问口令。")
+        try:
+            return push_dk_to_board(ip, lan_code, {
+                "carMac": mac, "carAddrType": addr_type, "keySlot": slot, "dk": dk,
+                "protocol": protocol, "expireTime": parse_expire_ms(body.get("expireTime")) or None, "activate": True,
+            })
+        except ValueError as error:
+            raise OperationError(str(error), 400) from error
+        except RuntimeError as error:
+            raise OperationError(str(error), 502) from error
+
+    @staticmethod
+    def address_choice(body):
+        value = body.get("carAddrType", -1)
+        if value == -1 and type(value) is int:
+            return -1
+        return parse_uint(value, 1)
 
     def test_dk_auth(self, body):
         result = self.dk_board_request(body, "/api/dk/test-auth", b"", 35.0)
@@ -296,6 +305,7 @@ class Wizard:
                 password_28=password_28,
                 ble_only=ble_only,
                 seed_path=seed_path,
+                car_addr_type=self.address_choice(body),
             )
         except ValueError as error:
             raise OperationError(str(error), 400) from error
@@ -395,7 +405,18 @@ class WizardHandler(BaseHTTPRequestHandler):
         tokens = self.headers.get_all("X-CSRF-Token", [])
         if (not self._same_origin() or len(tokens) != 1
                 or not hmac.compare_digest(tokens[0].encode("latin-1"), wizard.token.encode("ascii"))):
+            self.close_connection = True
             self._error(403, "本地会话校验失败，请刷新页面。")
+            # Windows may reset a socket with unread POST bytes before the
+            # browser sees the 403. Discard only a small, well-framed body.
+            lengths = self.headers.get_all("Content-Length", [])
+            if (not self.headers.get("Transfer-Encoding") and len(lengths) == 1
+                    and re.fullmatch(r"[0-9]{1,5}", lengths[0]) and int(lengths[0]) <= 8192):
+                try:
+                    self.connection.settimeout(0.25)
+                    self.rfile.read(int(lengths[0]))
+                except OSError:
+                    pass
             return
         actions = {"/api/detect": wizard.detect, "/api/flash": wizard.flash, "/api/usb/hello": wizard.hello,
                    "/api/usb/wifi-scan": wizard.scan, "/api/usb/wifi-set": wizard.wifi_set,

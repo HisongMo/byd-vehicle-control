@@ -26,16 +26,27 @@ typedef struct {
     uint32_t config_session;
     uint32_t presence_session;
     uint32_t near_generation;
+    uint32_t approach_generation;
     bool signal_loss;
     bool lock;
+    bool dk_auto_preconnect; // Snapshot for the DK unlock executor. No effect on locking.
+    bool auto_unlock_ac; // Opt-in, only for the current approach.
     uint8_t device;
+    uint8_t retries; // Only definite pre-transmission failures can consume this budget.
     int64_t deadline_us;
+    int64_t unlock_not_before_ms; // A marginal single packet must be followed by a new observation.
     uint8_t power_cmd; // Zero skips the pre-lock step.
     uint8_t window_cmd; // Zero skips the post-lock step.
 } ble_auto_request_t;
 
-#define BLE_DEFAULT_NEAR (-60)
-#define BLE_DEFAULT_FAR (-82)
+typedef struct {
+    int rssi, near;
+    int64_t age_ms; // -1 when there is no current phone sample.
+    bool connected_sample;
+} ble_unlock_sample_t;
+
+#define BLE_DEFAULT_NEAR (-85)
+#define BLE_DEFAULT_FAR (-90)
 #define BLE_DEFAULT_COOLDOWN_SEC 30
 #define BLE_DEFAULT_SIGNAL_TIMEOUT_SEC 45
 #define BLE_SIGNAL_TIMEOUT_MIN_SEC 8
@@ -48,6 +59,11 @@ typedef struct {
 #define BLE_PROXIMITY_HOLD_2_MS INT64_C(300)
 #define BLE_PROXIMITY_HOLD_MS INT64_C(800)
 #define BLE_PROXIMITY_RETRY_MS INT64_C(5000)
+#define BLE_SIGNAL_RESUME_GRACE_MS INT64_C(1000) // two connected RSSI poll intervals
+#define BLE_RETRY_SAMPLE_FRESH_MS INT64_C(1000)
+#define BLE_UNLOCK_SAMPLE_FRESH_MS INT64_C(1000)
+#define BLE_UNLOCK_SAMPLE_WAIT_MS 1000
+#define BLE_UNLOCK_EDGE_DB 3
 #define BLE_SCAN_SIGNAL_TIMEOUT_MS INT64_C(12000)
 #define BLE_SCAN_RESTART_AFTER_MS INT64_C(1000)
 
@@ -65,6 +81,8 @@ typedef struct {
     bool auto_unlock;
     bool auto_lock;
     bool dry_run;
+    bool dk_auto_preconnect;
+    bool auto_unlock_ac;
     bool auto_lock_power_off;
     bool auto_lock_close_windows;
     uint8_t power_off_cmd;
@@ -101,6 +119,7 @@ typedef struct {
     // consecutive packets and the first packet time for the active zone.
     ble_proximity_logic_t logic;
     bool visible;
+    bool connected_sample;
     int rssi;
     int64_t last_seen_ms, timeout_base_ms;
 } ble_presence_t;

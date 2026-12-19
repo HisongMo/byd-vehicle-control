@@ -71,6 +71,7 @@ class LegacyKeyActivity : Activity() {
     private lateinit var showPassword: CheckBox
     private lateinit var bleOnly: Switch
     private lateinit var dkMac: EditText
+    private lateinit var legacyAddrType: Spinner
     private lateinit var dkAddrType: Spinner
     private lateinit var dkSlot: EditText
     private lateinit var dkKeyInput: EditText
@@ -225,7 +226,14 @@ class LegacyKeyActivity : Activity() {
             )
         }
         root.requestFocus()
-        watchEdits(mac, phone, password, dkMac, dkSlot, dkKeyInput) { updateControls() }
+        watchEdits(mac, phone, password, dkMac, dkSlot) { updateControls() }
+        watchEdits(dkKeyInput) {
+            // Scans and cache loads set their metadata after replacing the text.
+            // A manual replacement must not inherit a previous key's expiry.
+            dkProtocol = 1
+            dkExpireTime = null
+            updateControls()
+        }
         watchEdits(lanCode) { resetBoardStatus() }
         watchEdits(ip) {
             if (lanCode.length() == 0) resetBoardStatus() else lanCode.text.clear()
@@ -413,6 +421,7 @@ class LegacyKeyActivity : Activity() {
             "legacy" -> "老钥匙 (Legacy)"
             "dk" -> "新钥匙 (DK)"
             "dk_unissued" -> "新钥匙未下发"
+            "conflict" -> "钥匙资料冲突"
             else -> "未知钥匙类型"
         }
         familyBadge.text = "$title · 点击展开或收起诊断"
@@ -422,17 +431,17 @@ class LegacyKeyActivity : Activity() {
         familyBadge.visibility = diagnosticButton.visibility
         if (material.keyFamily == "dk") {
             setKeyMode(true)
-            if (material.carMac.isNotEmpty()) dkMac.setText(material.carMac)
+            dkMac.setText(material.carMac)
             if (material.keySlot != null) dkSlot.setText(material.keySlot.toString()) else dkSlot.text.clear()
-            if (material.dkHex.isNotEmpty()) dkKeyInput.setText(material.dkHex)
+            dkKeyInput.setText(material.dkHex)
             dkProtocol = material.protocol ?: 1
             dkExpireTime = material.expireTime
-            if (material.carMac.isNotEmpty() || material.dkHex.isNotEmpty()) {
+            if (material.carMac.isNotEmpty() && material.dkHex.isNotEmpty() && material.keySlot != null) {
                 saveDkKey(
                     SettingsStore.DkKeyCache(
                         dkMac.text.toString(),
-                        dkAddrType.selectedItemPosition,
-                        material.keySlot ?: -1,
+                        dkAddrType.selectedItemPosition.coerceIn(0, 2) - 1,
+                        material.keySlot,
                         dkKeyInput.text.toString().trim().lowercase(Locale.ROOT),
                         dkProtocol,
                         dkExpireTime ?: 0L
@@ -446,14 +455,19 @@ class LegacyKeyActivity : Activity() {
                 material.expireTime?.let {
                     append("\n有效期至：${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it))}")
                 }
-                append("\n可直接向下核对并一键写入 ESP32（无需 bydseed.bin）。")
+                append(if (material.carMac.isEmpty() || material.keySlot == null) "\n资料不完整，请补齐后再写入。" else "\n请核对车机地址和槽位后写入。")
             }
-            qrStatus.setTextColor(if (material.keySlot != null) ACCENT else ERROR)
+            qrStatus.setTextColor(if (material.keySlot != null && material.carMac.isNotEmpty()) ACCENT else ERROR)
             updateControls()
             return
         }
         if (material.keyFamily != "legacy") {
+            listOf(mac, phone, password, dkMac, dkSlot, dkKeyInput).forEach { it.text.clear() }
+            dkProtocol = 1
+            dkExpireTime = null
+            renderPhoneCandidates(emptyList())
             qrStatus.text = when (material.keyFamily) {
+                "conflict" -> "检测到相互冲突的钥匙资料，已停止回填。请确认车辆后重新扫码。"
                 "dk_unissued" -> "检测到新钥匙车型，但云端暂未下发蓝牙钥匙，请先在比亚迪官方 App 的蓝牙钥匙/授权详情中开启授权后重试"
                 else -> "云端未返回可识别的蓝牙钥匙资料，请确认授权后重试。"
             }
@@ -461,21 +475,21 @@ class LegacyKeyActivity : Activity() {
             return
         }
         setKeyMode(false)
-        if (material.carMac.isNotEmpty()) mac.setText(material.carMac)
-        if (material.password28Hex.isNotEmpty()) password.setText(material.password28Hex)
-        if (material.ownerPhone.isNotEmpty()) phone.setText(material.ownerPhone)
-        if (material.carMac.isNotEmpty() || material.password28Hex.isNotEmpty()) {
+        mac.setText(material.carMac)
+        password.setText(material.password28Hex)
+        phone.setText(material.ownerPhone)
+        if (material.carMac.isNotEmpty() && LegacyKeyConfig.validPhone(material.ownerPhone) &&
+            LegacyKeyConfig.validPassword(material.password28Hex)) {
             saveLegacyKey(SettingsStore.LegacyKeyCache(
-                mac.text.toString(), phone.text.toString(), password.text.toString(), bleOnly.isChecked
+                material.carMac, material.ownerPhone, material.password28Hex, bleOnly.isChecked,
+                legacyAddrType.selectedItemPosition.coerceIn(0, 2) - 1
             ))
         }
         renderPhoneCandidates(material.phoneCandidates)
 
         val summary = when {
-            material.ownerPhone.isEmpty() && LegacyKeyConfig.validPhone(phone.text.toString()) ->
-                "扫码成功，已保留表单中的车主手机号。请核对后写入 ESP32。"
-            material.ownerPhone.isEmpty() ->
-                "扫码成功，已回填 MAC 与蓝牙密码；云端未返回车主手机号，请在下方补填 11 位车主手机号后推送。"
+            material.ownerPhone.isEmpty() || material.carMac.isEmpty() ->
+                "扫码资料不完整，请补齐车机 MAC 和车主手机号再写入。"
             else ->
                 "扫码成功，已自动回填车机 MAC、车主手机号与 28 位蓝牙密码！可直接向下核对并一键写入 ESP32。"
         }
@@ -489,7 +503,7 @@ class LegacyKeyActivity : Activity() {
         styleTabButton(modeDkBtn, dk)
         legacyFieldsBox.visibility = if (dk) View.GONE else View.VISIBLE
         dkFieldsBox.visibility = if (dk) View.VISIBLE else View.GONE
-        write.text = if (dk) "一键写入新钥匙到开发板" else "一键写入并验证"
+        write.text = if (dk) "写入并核对 DK 新钥匙" else "写入并核对老钥匙"
         testDkAuthBtn.visibility = if (dk) View.VISIBLE else View.GONE
         updateControls()
     }
@@ -510,10 +524,11 @@ class LegacyKeyActivity : Activity() {
                     }
                     phone.setText(savedLegacy.phone())
                     bleOnly.isChecked = savedLegacy.bleOnly()
+                    legacyAddrType.setSelection(addressPosition(savedLegacy.addrType()))
                 }
                 if (hasSavedDkKey && pendingScan == null) {
                     dkMac.setText(savedDk.mac())
-                    dkAddrType.setSelection(if (savedDk.addrType() == 1) 1 else 0)
+                    dkAddrType.setSelection(addressPosition(savedDk.addrType()))
                     if (savedDk.keySlot() in 0..255) dkSlot.setText(savedDk.keySlot().toString())
                     dkKeyInput.setText(savedDk.dkHex())
                     dkProtocol = savedDk.protocol().takeIf { it in 0..255 } ?: 1
@@ -533,7 +548,7 @@ class LegacyKeyActivity : Activity() {
     private fun saveLegacyKey(key: SettingsStore.LegacyKeyCache) {
         val context = applicationContext
         keyCacheExecutor.execute {
-            val saved = SettingsStore.saveLegacyKey(context, key.mac(), key.phone(), key.password(), key.bleOnly())
+            val saved = SettingsStore.saveLegacyKey(context, key.mac(), key.phone(), key.password(), key.bleOnly(), key.addrType())
             main.post {
                 if (isDestroyed || isFinishing) return@post
                 if (saved) hasSavedLegacyKey = true
@@ -583,6 +598,7 @@ class LegacyKeyActivity : Activity() {
                             dkProtocol = 1
                             listOf(mac, phone, password, dkMac, dkSlot, dkKeyInput).forEach { it.text.clear() }
                             dkAddrType.setSelection(0)
+                            legacyAddrType.setSelection(0)
                             showPassword.isChecked = false
                             showDkKey.isChecked = false
                             bleOnly.isChecked = false
@@ -685,6 +701,7 @@ class LegacyKeyActivity : Activity() {
         mac.setOnFocusChangeListener { _, focused ->
             if (!focused) LegacyKeyConfig.normalizeMac(mac.text.toString())?.let { mac.setText(it) }
         }
+        legacyAddrType = addressSelector(legacyFieldsBox)
         phone = field(legacyFieldsBox, "车主手机号", "11 位数字", InputType.TYPE_CLASS_NUMBER)
         phoneCandBox = column().apply { visibility = View.GONE }
         add(legacyFieldsBox, phoneCandBox, 6)
@@ -716,25 +733,8 @@ class LegacyKeyActivity : Activity() {
         dkMac.setOnFocusChangeListener { _, focused ->
             if (!focused) LegacyKeyConfig.normalizeMac(dkMac.text.toString())?.let { dkMac.setText(it) }
         }
-        add(dkFieldsBox, label("车机地址类型", 13, MUTED), 12)
-        dkAddrType = Spinner(this).apply {
-            adapter = object : ArrayAdapter<String>(
-                this@LegacyKeyActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("公开（Public · 推荐默认）", "随机（Random · 仅连不上时切）")
-            ) {
-                override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
-                    return super.getView(position, convertView, parent).also { view ->
-                        (view as? TextView)?.setTextColor(TEXT)
-                    }
-                }
-            }
-            background = shape(BACKGROUND, EDGE, 13)
-            minimumHeight = dp(48)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        }
-        add(dkFieldsBox, dkAddrType, 6)
-        add(dkFieldsBox, label("绝大多数比亚迪车机为「公开」，保持默认即可；仅在确认 MAC 无误却一直连接超时或无法控车时再切「随机」。", 12, MUTED), 4)
+        dkAddrType = addressSelector(dkFieldsBox)
+
         dkSlot = field(dkFieldsBox, "密钥槽位（Key Slot）", "0–255", InputType.TYPE_CLASS_NUMBER)
         dkKeyInput = field(dkFieldsBox, "DK 密钥（十六进制）", "2–64 位偶数长度十六进制", SECRET_INPUT)
         dkKeyHelp = label("", 13, MUTED)
@@ -779,6 +779,7 @@ class LegacyKeyActivity : Activity() {
             }
         }
         add(panel, detect, 12)
+        add(panel, label("写入校验需 v2.3.0 或更新固件。鉴权测试使用板上已保存的 DK。", 13, MUTED), 8)
         boardMessage = label("尚未检测开发板。", 14, MUTED).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -789,6 +790,31 @@ class LegacyKeyActivity : Activity() {
             visibility = View.GONE
         }
         add(panel, testDkAuthBtn, 8)
+    }
+
+    private fun addressPosition(type: Int) = if (type in 0..1) type + 1 else 0
+
+    private fun addressSelector(parent: LinearLayout): Spinner {
+        add(parent, label("车机地址类型", 13, MUTED), 12)
+        val selector = Spinner(this).apply {
+            adapter = object : ArrayAdapter<String>(
+                this@LegacyKeyActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("沿用板上同一车机的设置", "公开（Public）", "随机（Random）")
+            ) {
+                override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
+                    return super.getView(position, convertView, parent).also { view ->
+                        (view as? TextView)?.setTextColor(TEXT)
+                    }
+                }
+            }
+            background = shape(BACKGROUND, EDGE, 13)
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        add(parent, selector, 6)
+        add(parent, label("首次写入或更换车机时默认 Public。扫码会保留你的选择。", 12, MUTED), 4)
+        return selector
     }
 
     private fun selection(): BoardSelection? = try {
@@ -811,7 +837,7 @@ class LegacyKeyActivity : Activity() {
                 showMessage("请输入 0–255 之间的密钥槽位（Key Slot）。", true)
                 return
             }
-            val addrType = if (dkAddrType.selectedItemPosition == 1) 1 else 0
+            val addrType = dkAddrType.selectedItemPosition.coerceIn(0, 2) - 1
             val dkCfg = try {
                 Esp32LegacyClient.DkConfig.fromInput(
                     dkMac.text.toString(), addrType, slotInt, dkKeyInput.text.toString(), dkProtocol, dkExpireTime
@@ -831,8 +857,8 @@ class LegacyKeyActivity : Activity() {
             }) { dkStatus, saved ->
                 showMessage(
                     listOf(
-                        "新钥匙（DK）写入成功并已激活（槽位 ${dkStatus.keySlot}，${dkStatus.dkLen} 字节，无需 bydseed.bin）。",
-                        "请将开发板带到车旁点击「仅测新钥匙鉴权（不控车）」验证握手。",
+                        "DK 已保存并核对，已启用 · 槽位 ${dkStatus.keySlot} · ${dkStatus.dkLen} 字节 · ${if (dkStatus.carAddrType == 1) "Random" else "Public"}。",
+                        "尚未测试本次车机鉴权，未发送控车指令。可在车旁点击「仅测新钥匙鉴权」。",
                         saved
                     ).filter { it.isNotEmpty() }.joinToString("\n")
                 )
@@ -842,22 +868,20 @@ class LegacyKeyActivity : Activity() {
         val mode = if (bleOnly.isChecked) LegacyMode.BLE_ONLY else LegacyMode.BLE_FIRST
         val keyPhone = phone.text.toString()
         val keyPassword = password.text.toString()
-        val key = LegacyKeyConfig.fromInput(mac.text.toString(), keyPhone, keyPassword, mode)
+        val key = LegacyKeyConfig.fromInput(mac.text.toString(), keyPhone, keyPassword, mode, legacyAddrType.selectedItemPosition.coerceIn(0, 2) - 1)
         val cache = SettingsStore.LegacyKeyCache(key.mac, keyPhone, keyPassword.uppercase(Locale.ROOT),
-            key.mode == LegacyMode.BLE_ONLY)
+            key.mode == LegacyMode.BLE_ONLY, key.addrType)
         mac.setText(key.mac)
-        withBoard(selected, "正在检查开发板状态…", { client ->
-            val status = client.status()
-            if (!status.hasSeed) {
-                throw Esp32LegacyClient.BoardError("开发板为旧版固件且缺少种子表，请先升级无种子表固件。")
-            }
-            postBoardProgress(status, "正在写入并验证三要素…")
-            val verified = client.writeConfig(key)
+        withBoard(selected, "正在写入并核对老钥匙…", { client ->
+            val result = client.write(key)
+            if (result !is Esp32LegacyClient.WriteResult.Verified)
+                throw Esp32LegacyClient.BoardError("老钥匙算法尚未就绪，请检查固件版本。")
+            val verified = result.status
             saveLegacyKey(cache)
             verified
         }) { status, saved ->
-            val seedSummary = if (status.seedBuiltin) "固件内置实时算法，无需 bydseed.bin。" else "开发板已有种子表，已跳过上传。"
-            showBoardStatus(status, "写入成功，老钥匙已就绪（ready=true）。$seedSummary", saved)
+            val address = if (status.carAddrType == 1) "Random" else "Public"
+            showBoardStatus(status, "老钥匙已保存并核对，已启用 · $address。尚未测试本次车机鉴权，未发送控车指令。", saved)
         }
     }
 
@@ -870,18 +894,10 @@ class LegacyKeyActivity : Activity() {
                 res.status?.let { append(" status=${String.format(Locale.ROOT, "%02X", it)}") }
                 if (res.elapsedMs > 0L) append(" (${res.elapsedMs}ms)")
                 if (res.message.isNotEmpty()) append("\n${res.message}")
+                append("\n本次仅测试车机鉴权，未发送控车指令。")
                 if (saved.isNotEmpty()) append("\n$saved")
             }
             showMessage(summary, !res.ok)
-        }
-    }
-
-    private fun postBoardProgress(status: Esp32LegacyClient.Status, message: String) {
-        main.post {
-            if (isDestroyed || isFinishing) return@post
-            boardStatus = status
-            showMessage(message)
-            updateControls()
         }
     }
 
@@ -942,12 +958,18 @@ class LegacyKeyActivity : Activity() {
         }
         val key = when {
             status.keyFamily == "dk" && status.dkReady -> "当前激活：新钥匙（DK）已就绪"
-            status.ready -> "当前激活：老钥匙已就绪"
+            status.keyFamily == "legacy" && status.ready -> "当前激活：老钥匙已就绪"
+            status.ready -> "老钥匙已保存，未确认启用"
             status.dkReady -> "新钥匙（DK）已就绪"
             else -> "钥匙未就绪"
         }
-        showMessage(listOf(headline.ifEmpty { key }, "已连接 · 分区 $partition", seed, storageNotice)
-            .filter { it.isNotEmpty() }.joinToString("\n"))
+        val support = when {
+            !status.storageReady -> "钥匙存储待恢复，请重启并核对板上配置。"
+            status.keyWriteVersion != 1 -> "请先升级至 v2.3.0 或更新固件，再写入钥匙。"
+            else -> ""
+        }
+        showMessage(listOf(headline.ifEmpty { key }, "已连接 · 分区 $partition", seed, support, storageNotice)
+            .filter { it.isNotEmpty() }.joinToString("\n"), support.isNotEmpty())
     }
 
     private fun showMessage(text: String, error: Boolean = false) {
@@ -973,24 +995,24 @@ class LegacyKeyActivity : Activity() {
         dkKeyHelp.setTextColor(if (dkHexValid) MUTED else ERROR)
 
         val idle = !busy
-        val keyIdle = idle && !keyCacheBusy
+        val keyIdle = idle && !keyCacheBusy && !qrRunning
         val hasMac = LegacyKeyConfig.normalizeMac(mac.text.toString()) != null
         listOf(lanMode, ip, lanCode, detect).forEach { it.isEnabled = idle }
-        listOf(mac, phone, password, bleOnly, showPassword, dkMac, dkAddrType, dkSlot, dkKeyInput, showDkKey, modeLegacyBtn, modeDkBtn)
+        listOf(mac, phone, password, bleOnly, legacyAddrType, showPassword, dkMac, dkAddrType, dkSlot, dkKeyInput, showDkKey, modeLegacyBtn, modeDkBtn)
             .forEach { it.isEnabled = keyIdle }
         write.isEnabled = if (editingDkMode) {
             keyIdle && dkMacValid && dkSlotValid && dkHexValid
         } else {
             keyIdle && hasMac && phoneValid && passwordValid
         }
-        testDkAuthBtn.isEnabled = idle
+        testDkAuthBtn.isEnabled = keyIdle
         val hasKeyData = hasSavedLegacyKey || hasSavedDkKey || mac.length() > 0 || phone.length() > 0 ||
             password.length() > 0 || dkMac.length() > 0 || dkSlot.length() > 0 || dkKeyInput.length() > 0 ||
             phoneCandBox.childCount > 0
         clearKey.visibility = if (hasKeyData) View.VISIBLE else View.GONE
         clearKey.isEnabled = keyIdle && hasKeyData
         listOf(detect, write, testDkAuthBtn, clearKey).forEach { it.alpha = if (it.isEnabled) 1f else .5f }
-        qrStartBtn.isEnabled = keyIdle
+        qrStartBtn.isEnabled = idle && !keyCacheBusy
         qrStartBtn.alpha = if (qrStartBtn.isEnabled) 1f else .5f
         qrCancelBtn.visibility = if (qrRunning) View.VISIBLE else View.GONE
     }

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "byd_legacy_frames.h"
+#include "ble_vehicle.h"
 
 // Legacy BLE Diffie-Hellman parameters matching the KA frame below:
 //   g = 0x0773 (ka[5..6]), p = 0xFE27 (ka[9..10]), A = g^a mod p = 0xEC4A (ka[13..14]).
@@ -111,6 +112,18 @@ void byd_build_pwd_frame(const uint8_t pwd14[14], const uint8_t seed[16], uint8_
     out[2] = 0xe2;
     memcpy(out + 3, pwd14, 14);
     seal_frame(out, seed);
+}
+
+bool byd_legacy_subscribe_lock(const uint8_t seed[16], uint8_t out[20])
+{
+    out[2] = 0xd2;
+    out[3] = 1;
+    out[4] = 4;
+    out[5] = CAR_LOCK;
+    out[6] = 0;
+    memset(out + 7, 0xff, 10);
+    seal_frame(out, seed);
+    return true;
 }
 
 void byd_build_ctrl_frame(uint8_t cmd, uint16_t counter, const uint8_t uid11[11],

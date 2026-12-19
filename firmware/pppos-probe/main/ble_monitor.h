@@ -73,14 +73,18 @@ void ble_monitor_pair_stop(void);
 esp_err_t ble_monitor_bind(const char *address, const char *name);
 esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
                                int near, int far, int cooldown_seconds,
-                               int signal_timeout_seconds, int near_samples,
+                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac,
                                bool power_off, uint8_t power_cmd, bool close_windows, uint8_t window_cmd,
                                const char **error_message);
 bool ble_monitor_can_submit_auto(const ble_auto_request_t *automatic, const char *action, const char **reason);
+bool ble_monitor_can_write_auto(const ble_auto_request_t *automatic, const char *action,
+                                const char **reason, ble_unlock_sample_t *sample);
+void ble_monitor_on_key_change(void);
 void ble_monitor_on_control_update(const char *state, const char *reason, bool pending);
 void ble_monitor_set_wifi_state(bool enabled, bool joining);
 bool ble_monitor_set_ota_scan_paused(bool paused);
-uint32_t ble_monitor_preconnect_session(uint32_t *pause_generation);
+uint32_t ble_monitor_preconnect_session(uint32_t *pause_generation, bool *allow_dk);
+bool ble_monitor_latest_sample(ble_unlock_sample_t *sample);
 bool ble_monitor_pairing(void);
 // These scan operations run on the NimBLE host task.
 bool ble_monitor_car_scan(bool search);

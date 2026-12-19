@@ -35,6 +35,8 @@
 #define BOOT_BUTTON_GPIO ((gpio_num_t)CONFIG_QCBY_BOOT_BUTTON_GPIO)
 #define USB_CONNECT_TIMEOUT_US INT64_C(20000000)
 #define USB_SCAN_WAIT_US INT64_C(5000000)
+#define STA_JOIN_US INT64_C(30000000)
+#define STA_RECONNECT_ASSOC_US INT64_C(5000000)
 #define SCAN_RECORD_LIMIT 24
 
 typedef struct {
@@ -67,9 +69,20 @@ static int64_t usb_deadline;
 static bool usb_attempt;
 static int64_t scan_deadline;
 
+static bool changing_channel_locked(void)
+{
+    return sta_attempting && !sta_associated;
+}
+
+static bool background_join_locked(void)
+{
+    return !usb_attempt && (view.saved || sta_failures > 0);
+}
+
 static void sync_ble_scan_locked(void)
 {
-    ble_monitor_set_wifi_state(applied_radio, applied_radio && sta_attempting);
+    // Once associated, the STA has chosen its channel. DHCP needs no BLE blackout.
+    ble_monitor_set_wifi_state(applied_radio, applied_radio && changing_channel_locked());
 }
 
 static int64_t backoff_us(unsigned failures, int reason)
@@ -247,6 +260,8 @@ static void interface_event(void *arg, esp_event_base_t base, int32_t id, void *
         if (sta_attempting && event->ssid_len == strlen(view.ssid) &&
             memcmp(event->ssid, view.ssid, event->ssid_len) == 0) {
             sta_associated = true;
+            if (background_join_locked()) retry_at = esp_timer_get_time() + STA_JOIN_US;
+            sync_ble_scan_locked();
         }
         xSemaphoreGive(mutex);
         ESP_LOGI(TAG, "STA_ASSOCIATED channel=%u", (unsigned)event->channel);
@@ -363,9 +378,12 @@ static void connect_station(const local_wifi_settings_t *settings)
         sync_ble_scan_locked();
     } else if (connect) {
         sta_attempting = true;
+        sta_associated = false;
         view.connection = "joining";
         view.reason = 0;
-        retry_at = now + INT64_C(30000000);
+        // An out-of-range saved AP must not monopolise the car radio for the
+        // full provisioning/DHCP timeout on every background reconnect.
+        retry_at = now + (background_join_locked() ? STA_RECONNECT_ASSOC_US : STA_JOIN_US);
         sync_ble_scan_locked();
     }
     xSemaphoreGive(mutex);
@@ -530,7 +548,6 @@ static void station_worker(void *arg)
         bool connect = applied_radio && active.ssid[0] &&
                        retry_at && retry_at <= now && !pause_for_ap;
         bool save = pending_save && view.station.ip.addr;
-        bool joining = sta_attempting;
         bool scan = scan_deadline && applied_radio && want_radio && sta_started &&
                     (!sta_attempting || sta_associated) && !disconnect;
         bool update_pending = uxQueueMessagesWaiting(updates) != 0;
@@ -551,7 +568,6 @@ static void station_worker(void *arg)
             bool changed = apply_radio(want_radio, source, active.ssid[0]);
             radio_retry_at = changed ? 0 : esp_timer_get_time() + INT64_C(500000);
             if (changed) {
-                joining = false;
                 connect = false;
                 save = false;
                 scan = false;
@@ -576,7 +592,6 @@ static void station_worker(void *arg)
         if (replace) {
             if (disconnect_old) esp_wifi_disconnect();
             pending_save = have_storage && active.ssid[0];
-            joining = false;
             connect = false;
             save = false;
             if (have_storage && !active.ssid[0]) {
@@ -591,7 +606,6 @@ static void station_worker(void *arg)
             scan_station();
         } else if (connect) {
             connect_station(&active);
-            joining = true;
         }
         if (save) {
             esp_err_t err = nvs_set_blob(nvs, "station", &active, sizeof(active));
@@ -603,15 +617,15 @@ static void station_worker(void *arg)
             pending_save = false;
         }
 
-        // Hold the reservation while the driver's asynchronous STA join can change the SoftAP channel.
-        if (!joining) {
-            xSemaphoreTake(mutex, portMAX_DELAY);
-            bool settled = !sta_attempting && !disconnect_conflict && !(pending_save && view.station.ip.addr);
-            xSemaphoreGive(mutex);
-            if (settled) {
-                vehicle_operation_release(VEHICLE_OP_WIFI);
-                reserved = false;
-            }
+        // Keep OTA away from a potential SoftAP channel change, but don't
+        // hold the control reservation while waiting for a DHCP lease.
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        bool settled = !changing_channel_locked() && !disconnect_conflict &&
+                       !(pending_save && view.station.ip.addr);
+        xSemaphoreGive(mutex);
+        if (settled) {
+            vehicle_operation_release(VEHICLE_OP_WIFI);
+            reserved = false;
         }
     }
 }

@@ -1,4 +1,5 @@
 #include "byd_ble_dk_codec.h"
+#include "ble_vehicle.h"
 
 #include <string.h>
 #include "mbedtls/aes.h"
@@ -125,6 +126,13 @@ bool byd_dk_auth_frame(const byd_dk_session_t *session, uint8_t frame[20])
     uint8_t plain[16];
     memset(plain, 0xff, 12);
     plain[0] = 0xd8;
+    return seal(session, plain, frame);
+}
+
+bool byd_dk_subscribe_lock(const byd_dk_session_t *session, uint8_t frame[20])
+{
+    uint8_t plain[16] = {0xd2, 1, 4, CAR_LOCK, 0};
+    memset(plain + 5, 0xff, 7);
     return seal(session, plain, frame);
 }
 

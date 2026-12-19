@@ -20,6 +20,6 @@ bool local_admin_valid_token(const char *token, unsigned length);
 bool local_admin_submit_auto_control(const char *action, const ble_auto_request_t *automatic, const char **reject_reason);
 bool local_admin_take_control(vehicle_command_t *command);
 const char *local_admin_cloud_error(uint32_t token_revision);
-void local_admin_control_channel(const char *channel);
+void local_admin_control_channel(const char *channel, const char *family);
 void local_admin_control_rejected(uint8_t code);
 void local_admin_control_update(const char *state, const char *reason, bool pending);

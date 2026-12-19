@@ -8,12 +8,14 @@
 #include <string.h>
 
 #include "ble_monitor.h"
+#include "ble_vehicle.h"
 #include "byd_ble_dk.h"
 #include "byd_legacy_frames.h"
 #include "byd_legacy_table.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "event_log.h"
+#include "vehicle_operation.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -38,6 +40,17 @@
 #define DK_IDLE_MS 7000 // Release the vehicle slot before the optional 7.5 s status query.
 #define RESIDENCE_MS 120000
 #define PRECONNECT_COOLDOWN_MS 60000
+#define PRECONNECT_GRACE_MS 1000
+#define CAR_OBSERVE_MS 6000
+#define CAR_VERIFY_MS 3200
+
+// Only the preconnect worker publishes RUNNING, and only while it owns
+// link_mutex. A foreground owner never observes a previous owner's yield.
+enum { PRECONNECT_IDLE, PRECONNECT_RUNNING, PRECONNECT_YIELD };
+static atomic_uint preconnect_phase;
+static atomic_bool retire_idle_link;
+enum { READ_IDLE, READ_PENDING, READ_CONNECTING, READ_LISTENING, READ_FAILED, READ_DONE };
+static atomic_uint vehicle_read_state;
 
 static const char *const TAG = "byd_legacy";
 
@@ -96,7 +109,7 @@ static struct {
     uint8_t seed[16];
     byd_dk_session_t dk;
     int64_t hard_deadline, idle_deadline;
-    bool open, ready, cached;
+    bool open, ready, cached, reports_requested;
 } session;
 
 // The host checks the connection immediately before writing. In a two-link
@@ -153,7 +166,29 @@ static int64_t step_deadline(int64_t deadline, unsigned ms)
 
 static bool cancelled(unsigned epoch)
 {
-    return epoch != atomic_load(&disconnect_epoch);
+    return epoch != atomic_load(&disconnect_epoch) ||
+           atomic_load(&preconnect_phase) == PRECONNECT_YIELD;
+}
+
+static void yield_background_link(void)
+{
+    unsigned expected = PRECONNECT_RUNNING;
+    if (atomic_compare_exchange_strong(&preconnect_phase, &expected, PRECONNECT_YIELD)) {
+        post_event(CANCEL, 0, 0, 0);
+    }
+}
+
+// Give an almost-ready handshake a chance to finish and be reused. Otherwise
+// yield only that background handshake, with time to close its NimBLE handle.
+static bool take_foreground_link(int64_t deadline)
+{
+    int64_t start = now_ms();
+    int64_t grace = step_deadline(deadline, PRECONNECT_GRACE_MS) - start;
+    if (grace <= 0) return false;
+    if (xSemaphoreTake(link_mutex, pdMS_TO_TICKS(grace)) == pdTRUE) return true;
+    yield_background_link();
+    int64_t remaining = step_deadline(deadline, CLOSE_MAX_MS + 500) - now_ms();
+    return remaining > 0 && xSemaphoreTake(link_mutex, pdMS_TO_TICKS(remaining)) == pdTRUE;
 }
 
 void byd_legacy_preconnect_wake(void)
@@ -163,7 +198,10 @@ void byd_legacy_preconnect_wake(void)
 
 void byd_legacy_phone_seen(uint32_t presence)
 {
-    if (atomic_exchange(&observed_presence, presence) != presence) byd_legacy_preconnect_wake();
+    if (atomic_exchange(&observed_presence, presence) != presence) {
+        atomic_store(&retire_idle_link, false);
+        byd_legacy_preconnect_wake();
+    }
 }
 
 void byd_legacy_disconnect(void)
@@ -176,8 +214,12 @@ void byd_legacy_disconnect(void)
 
 void byd_legacy_phone_lost(void)
 {
-    byd_legacy_disconnect();
+    // Loss of the last phone can coincide with a lock or a manual command.
+    // Retire idle links without invalidating a foreground command's receipt.
     atomic_store(&observed_presence, 0);
+    atomic_store(&retire_idle_link, true);
+    yield_background_link();
+    byd_legacy_preconnect_wake();
 }
 
 static void set_stage(const char *stage)
@@ -214,6 +256,7 @@ static void post_event(event_kind_t kind, int status, uint16_t first, uint16_t s
 static void complete_close(void)
 {
     bool requested = host.closing;
+    ble_vehicle_end(host.id);
     ble_npl_callout_stop(&close_watchdog);
     host.id = 0;
     host.closing = false;
@@ -305,6 +348,14 @@ static int on_dk_write(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+static bool locked_again(uintptr_t link)
+{
+    car_view_t v;
+    ble_vehicle_view(&v);
+    return v.connected && v.link == link && v.lock == CAR_LOCKED &&
+           ble_vehicle_stable(&v, 0, now_ms());
+}
+
 static void write_on_host(struct ble_npl_event *event)
 {
     (void)event;
@@ -313,7 +364,11 @@ static void write_on_host(struct ble_npl_event *event)
     } else if (request.dk && atomic_load(&dk_invalidated)) {
         tx_request.rc = BLE_HS_EAUTHEN;
     } else if (tx_request.automatic.presence_session &&
-               !ble_monitor_can_submit_auto(&tx_request.automatic, tx_request.action, &tx_request.cancel_reason)) {
+               !ble_monitor_can_write_auto(&tx_request.automatic, tx_request.action, &tx_request.cancel_reason, NULL)) {
+        tx_request.rc = BLE_HS_EAPP;
+    } else if (tx_request.automatic.presence_session && !strcmp(tx_request.action, "ac_on") &&
+               locked_again(host.id)) {
+        tx_request.cancel_reason = "ble_status_mismatch";
         tx_request.rc = BLE_HS_EAPP;
     } else if ((tx_request.sent_at = now_ms()) >= tx_request.deadline || cancelled(tx_request.epoch)) {
         tx_request.rc = BLE_HS_ETIMEOUT;
@@ -330,6 +385,7 @@ static void write_on_host(struct ble_npl_event *event)
 static void on_payload(const uint8_t reply[BYD_REPLY_LEN], void *arg)
 {
     (void)arg;
+    if (ble_vehicle_feed(host.id, reply, BYD_REPLY_LEN, now_ms())) return;
     if (reply[0] != BYD_RSP_VERSION && reply[0] != BYD_RSP_KA &&
             reply[0] != BYD_RSP_AUTH && reply[0] != BYD_RSP_CONTROL) return;
     link_event_t event = {.kind = REPLY, .arrived_ms = now_ms()};
@@ -340,9 +396,12 @@ static void on_payload(const uint8_t reply[BYD_REPLY_LEN], void *arg)
 static void on_dk_payload(const uint8_t reply[BYD_DK_PAYLOAD_LEN], void *arg)
 {
     (void)arg;
+    // DK's last octet is the transport CRC. Never treat it as vehicle data.
+    if (ble_vehicle_feed(host.id, reply, BYD_REPLY_LEN, now_ms())) return;
     bool challenge = reply[0] == 0x2a && reply[1] == 0xd6;
     bool auth = reply[0] == 0x2b && reply[1] == 0xd8;
     if (atomic_load(&dk_authenticated) && (challenge || (auth && reply[2] != 1))) {
+        ble_vehicle_end(host.id);
         atomic_store(&dk_invalidated, true);
         post_event(LINK_LOST, BLE_HS_EAUTHEN, 0, 0);
         byd_legacy_preconnect_wake();
@@ -413,6 +472,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         if (event->disconnect.conn.conn_handle != host.conn) break;
+        ble_vehicle_end(host.id);
         host.conn = BLE_HS_CONN_HANDLE_NONE;
         atomic_store(&car_connected, false);
         if (host.closing) complete_close();
@@ -700,6 +760,100 @@ static void log_extra_reply(uint8_t cmd, const uint8_t *reply)
     }
 }
 
+// Hold an authenticated connection through a brief RSSI dip. This runs only
+// on the foreground executor, before allocating a counter or submitting a frame.
+static bool await_control_signal(const ble_auto_request_t *automatic, const char *action,
+                                 int64_t deadline, const char **reason)
+{
+    if (!automatic) return true;
+    if (automatic->lock) return ble_monitor_can_submit_auto(automatic, action, reason);
+    int64_t start = now_ms();
+    int64_t limit = step_deadline(deadline, BLE_UNLOCK_SAMPLE_WAIT_MS);
+    if (automatic->deadline_us / 1000 < limit) limit = automatic->deadline_us / 1000;
+    const char *why = "";
+    ble_unlock_sample_t sample = { .age_ms = -1 };
+    bool ready = false;
+    for (;;) {
+        if (cancelled(request.epoch)) {
+            why = "ble_cancelled";
+            break;
+        }
+        if (!atomic_load(&car_connected) || (request.dk && atomic_load(&dk_invalidated))) {
+            why = "ble_link_unavailable";
+            break;
+        }
+        ready = ble_monitor_can_write_auto(automatic, action, &why, &sample);
+        if (ready || strcmp(why, "near_sample_pending")) break;
+        if (!delay_with_budget(50, limit)) {
+            if (cancelled(request.epoch)) why = "ble_cancelled";
+            break;
+        }
+    }
+    if (!ready && reason) *reason = why;
+    if (sample.age_ms >= 0) {
+        event_log_add("auto", ready ? 'I' : 'W',
+                      "%s 手机%d dBm(%s) 阈值%d 样本%lldms 等待%lldms %s",
+                      !strcmp(action, "ac_on") ? "空调复核" : "解锁复核",
+                      sample.rssi, sample.connected_sample ? "已连接" : "广播", sample.near,
+                      (long long)sample.age_ms, (long long)(now_ms() - start),
+                      ready ? "达标" : why);
+    } else {
+        event_log_add("auto", 'W', "%s 无可用信号 %s", !strcmp(action, "ac_on") ? "空调复核" : "解锁复核", why);
+    }
+    return ready;
+}
+
+static bool reports_available(void)
+{
+    return session.ready && !cancelled(request.epoch) && atomic_load(&car_connected) &&
+           (!request.dk || !atomic_load(&dk_invalidated));
+}
+
+// All reads share the same authenticated transport. No probing of alternate
+// keys, no periodic reconnects, and no use of a lock/unlock as a status query.
+static void subscribe_lock(int64_t deadline, bool background)
+{
+    if (session.reports_requested || !reports_available()) return;
+    car_view_t v;
+    ble_vehicle_view(&v);
+    if (!v.connected || v.link != request.id || v.dk != request.dk) return;
+    // Give the vehicle time to leave handshake mode. This runs only after
+    // an accepted command or during an explicit read, never before a command.
+    while (now_ms() < v.auth_at + 800) {
+        if ((background && vehicle_operation_current() != VEHICLE_OP_IDLE) ||
+            !reports_available() || !delay_with_budget(40, deadline)) return;
+    }
+    if (!reports_available() || now_ms() + HOST_WRITE_MS >= deadline ||
+        (background && vehicle_operation_current() != VEHICLE_OP_IDLE)) return;
+    session.reports_requested = true;
+    uint8_t frame[BYD_FRAME_LEN];
+    bool made = request.dk ? byd_dk_subscribe_lock(&session.dk, frame) :
+                             byd_legacy_subscribe_lock(session.seed, frame);
+    bool ok = made && write_frame(session.conn, session.tx, frame, sizeof(frame), deadline);
+    mbedtls_platform_zeroize(frame, sizeof(frame));
+    ble_vehicle_submitted(request.id, ok);
+}
+
+static const char *verify_lock(uint8_t cmd, int64_t ack, int64_t deadline)
+{
+    if (cmd != BYD_CMD_LOCK && !byd_unlock_command(cmd)) return "ble_ack";
+    ble_vehicle_after(request.id, ack);
+    int64_t limit = step_deadline(deadline, CAR_VERIFY_MS);
+    if (delay_with_budget(65, limit)) subscribe_lock(limit, false);
+    // Let a transient opposite reading settle. Require two fresh observations
+    // after this very receipt, even when reusing an existing connection.
+    car_verdict_t verdict = CAR_UNVERIFIED;
+    while (reports_available()) {
+        car_view_t v;
+        ble_vehicle_view(&v);
+        verdict = ble_vehicle_check(&v, request.id, cmd == BYD_CMD_LOCK, ack, now_ms());
+        if (verdict == CAR_MATCH) return "ble_status_confirmed";
+        if (!delay_with_budget(50, limit)) break;
+    }
+    if (reports_available() && verdict == CAR_OPPOSITE) return "ble_status_mismatch";
+    return "ble_ack";
+}
+
 // A sequence owns link_mutex across all steps, including the inter-command delays.
 typedef struct {
     unsigned epoch;
@@ -713,9 +867,6 @@ static byd_ble_result_t send_control(sequence_t *seq, const byd_legacy_key_t *ke
                                      const ble_auto_request_t *automatic, const char *action,
                                      int64_t deadline, attempt_t *attempt, uint8_t *reject_code)
 {
-    if (automatic && !ble_monitor_can_submit_auto(automatic, action, &attempt->reason)) {
-        return BLE_CTRL_CANCELLED;
-    }
     if (cancelled(request.epoch)) {
         attempt->reason = "ble_cancelled";
         return BLE_CTRL_CANCELLED;
@@ -726,6 +877,7 @@ static byd_ble_result_t send_control(sequence_t *seq, const byd_legacy_key_t *ke
         attempt->retryable = true;
         return BLE_CTRL_FAIL_BEFORE_TX;
     }
+    if (!await_control_signal(automatic, action, deadline, &attempt->reason)) return BLE_CTRL_CANCELLED;
     // Discard unsolicited or late replies from the idle period before the next frame.
     xQueueReset(events);
     set_stage("control");
@@ -758,7 +910,9 @@ static byd_ble_result_t send_control(sequence_t *seq, const byd_legacy_key_t *ke
         if (!byd_legacy_parse_control(reply.reply, cmd, reject_code)) continue;
         if (seq) seq->ack_ms = reply.arrived_ms - sent_ms;
         result = *reject_code == 1 ? BLE_CTRL_OK : BLE_CTRL_REJECTED;
-        attempt->reason = result == BLE_CTRL_OK ? "ble_ack" : "ble_ctrl_rejected";
+        attempt->reason = result != BLE_CTRL_OK ? "ble_ctrl_rejected" :
+                          seq && seq->probe_type ? "ble_ack" :
+                          verify_lock(cmd, reply.arrived_ms, deadline);
         break;
     }
     // An unsupported extra can time out on the same handles that just authenticated.
@@ -816,6 +970,10 @@ static byd_ble_result_t open_session(const byd_legacy_key_t *key, int64_t deadli
         session.tx = handles->tx_handle;
         session.ready = true;
         session.cached = use_cache;
+        if (allow_cache && atomic_load(&car_connected)) {
+            if (atomic_load(&vehicle_read_state) != READ_CONNECTING) atomic_store(&vehicle_read_state, READ_IDLE);
+            ble_vehicle_begin(request.id, false, now_ms());
+        }
         xSemaphoreTake(progress_mutex, portMAX_DELAY);
         progress.authenticated = true;
         xSemaphoreGive(progress_mutex);
@@ -833,6 +991,15 @@ static byd_ble_result_t open_session(const byd_legacy_key_t *key, int64_t deadli
 static bool close_attempt(int64_t deadline)
 {
     if (!session.open) return true;
+    ble_vehicle_end(request.id);
+    if (atomic_load(&vehicle_read_state) == READ_LISTENING) {
+        car_view_t v;
+        ble_vehicle_view(&v);
+        const char *status = !ble_vehicle_stable(&v, 0, now_ms()) ? "未核实" :
+                             v.lock == CAR_LOCKED ? "已锁定" : "已解锁";
+        event_log_add("ble", 'I', "只读门锁 · %s，收到 %u 条，忽略 %u 条", status, v.frames, v.ignored);
+        atomic_store(&vehicle_read_state, READ_DONE);
+    }
     bool dk = request.dk;
     int64_t started = now_ms();
     if (dk) byd_ble_dk_stage("disconnect");
@@ -975,6 +1142,10 @@ static byd_ble_result_t open_dk_session(int64_t deadline, unsigned epoch, const 
     if (result == BLE_CTRL_OK) {
         session.ready = true;
         session.idle_deadline = now_ms() + DK_IDLE_MS;
+        if (!probe_type && atomic_load(&car_connected) && !atomic_load(&dk_invalidated)) {
+            if (atomic_load(&vehicle_read_state) != READ_CONNECTING) atomic_store(&vehicle_read_state, READ_IDLE);
+            ble_vehicle_begin(request.id, true, now_ms());
+        }
         byd_ble_dk_stage("ready");
     }
 done:
@@ -985,6 +1156,12 @@ done:
 static byd_ble_result_t dk_control(sequence_t *seq, uint8_t cmd, const ble_auto_request_t *automatic, const char *action,
                                   int64_t deadline, byd_dk_result_t *out, uint8_t *reject_code)
 {
+    if (!await_control_signal(automatic, action, deadline, &out->message)) {
+        out->stage = "signal_check";
+        out->status = BLE_HS_EAPP;
+        byd_ble_dk_stage(out->stage);
+        return BLE_CTRL_CANCELLED;
+    }
     out->stage = "E5_cmd";
     out->message = "dk_write_failed";
     byd_ble_dk_stage(out->stage);
@@ -1014,7 +1191,9 @@ static byd_ble_result_t dk_control(sequence_t *seq, uint8_t cmd, const ble_auto_
         opcode = 0x24;
         if (seq) seq->ack_ms = reply.arrived_ms - sent_at;
         result = *reject_code == 1 ? BLE_CTRL_OK : BLE_CTRL_REJECTED;
-        out->message = result == BLE_CTRL_OK ? "ble_ack" : "ble_ctrl_rejected";
+        out->message = result != BLE_CTRL_OK ? "ble_ctrl_rejected" :
+                       seq && seq->probe_type ? "ble_ack" :
+                       verify_lock(cmd, reply.arrived_ms, deadline);
         break;
     }
     mbedtls_platform_zeroize(&reply, sizeof(reply));
@@ -1023,6 +1202,54 @@ done:
     out->status = rc;
     byd_ble_dk_log(out->stage, now_ms() - started, rc, opcode, *reject_code);
     return result;
+}
+
+// Run once under the original connection lock. Do not recursively dispatch a
+// second unlock, open a new link, retry an uncertain write, or use the gateway.
+static const char *unlock_ac(const ble_auto_request_t *automatic, const char *unlock_reason,
+                             const byd_legacy_key_t *key, int64_t deadline)
+{
+    if (!automatic || !automatic->presence_session || !automatic->auto_unlock_ac ||
+        automatic->lock || automatic->signal_loss) return NULL;
+    if (!unlock_reason || (strcmp(unlock_reason, "ble_ack") && strcmp(unlock_reason, "ble_status_confirmed")) ||
+        locked_again(request.id)) {
+        event_log_add("ctrl", 'W', "门锁状态不符，跳过自动开空调");
+        return "locked";
+    }
+    // The original approach, settings and deadline must still authorize the
+    // write after the independent lock check. Both transports recheck at TX.
+    const char *why = NULL;
+    if (!reports_available() || request.dk != (key == NULL) ||
+        now_ms() + HOST_WRITE_MS >= deadline ||
+        !ble_monitor_can_submit_auto(automatic, "ac_on", &why)) {
+        event_log_add("ctrl", 'W', "跳过自动开空调 (%s)", why ? why : "ble_link_unavailable");
+        return "skipped";
+    }
+    uint8_t status = 0;
+    byd_ble_result_t result;
+    if (request.dk) {
+        byd_dk_result_t extra = {0};
+        result = dk_control(NULL, BYD_CMD_AC_ON, automatic, "ac_on", deadline, &extra, &status);
+        why = extra.message;
+    } else {
+        attempt_t extra = {.cached = session.cached};
+        result = send_control(NULL, key, BYD_CMD_AC_ON, automatic, "ac_on", deadline, &extra, &status);
+        why = extra.reason;
+    }
+    if (result == BLE_CTRL_OK) {
+        event_log_add("ctrl", 'I', "自动开空调 · 已收到回执，运行状态未核实");
+        return "acknowledged";
+    }
+    if (result == BLE_CTRL_REJECTED) {
+        event_log_add("ctrl", 'W', "自动开空调 · 车机拒绝 0x%02X", status);
+        return "rejected";
+    }
+    if (result == BLE_CTRL_TX_NO_ACK) {
+        event_log_add("ctrl", 'W', "自动开空调 · 未收到回执，不补发");
+        return "unknown";
+    }
+    event_log_add("ctrl", 'W', "自动开空调 · 未发送 (%s)", why ? why : "ble_cancelled");
+    return why && !strcmp(why, "ble_status_mismatch") ? "locked" : "skipped";
 }
 
 static bool keep_link(const sequence_t *seq, byd_ble_result_t result)
@@ -1036,14 +1263,18 @@ static byd_ble_result_t run_dk(sequence_t *seq, uint8_t cmd, const ble_auto_requ
 {
     int64_t start = now_ms(), deadline = start + SESSION_MS;
     *out = (byd_dk_result_t){.stage = "connect", .message = "ble_radio_busy", .status = BLE_HS_EBUSY};
+    const char *ac_result = NULL;
     unsigned epoch = seq ? seq->epoch : atomic_load(&disconnect_epoch);
     byd_ble_result_t result = BLE_CTRL_FAIL_BEFORE_TX;
-    if (!seq && xSemaphoreTake(link_mutex, pdMS_TO_TICKS(SESSION_MS)) != pdTRUE) {
+    if (!seq && !take_foreground_link(deadline)) {
         out->elapsed_ms = now_ms() - start;
         return BLE_CTRL_CANCELLED;
     }
     const uint8_t *probe_type = seq ? seq->probe_type : NULL;
-    bool hit = !probe_type && session.ready && request.dk && cmd && !cancelled(request.epoch) &&
+    // A handshake can finish while a foreground command is queued. In fresh mode
+    // retire it before authentication, even if the worker has already made it ready.
+    bool fresh_unlock = automatic && cmd == BYD_CMD_UNLOCK && !automatic->dk_auto_preconnect;
+    bool hit = !fresh_unlock && !probe_type && session.ready && request.dk && cmd && !cancelled(request.epoch) &&
                !atomic_load(&dk_invalidated) && atomic_load(&car_connected) && now_ms() < session.idle_deadline;
     if (!hit) close_attempt(deadline);
     if (cancelled(epoch) || (automatic && !ble_monitor_can_submit_auto(automatic, action, &out->message))) {
@@ -1053,6 +1284,17 @@ static byd_ble_result_t run_dk(sequence_t *seq, uint8_t cmd, const ble_auto_requ
         int64_t work_deadline = deadline - CLOSE_RESERVE_MS;
         result = hit ? BLE_CTRL_OK : open_dk_session(work_deadline, epoch, probe_type, out);
         if (result == BLE_CTRL_OK && cmd) {
+            if (cmd == BYD_CMD_UNLOCK && !seq) {
+                ble_unlock_sample_t sample;
+                if (!automatic && ble_monitor_latest_sample(&sample)) {
+                    event_log_add("dk", 'I', "手动解锁 %s 最近手机%d dBm(%s) 样本%lldms",
+                                  hit ? "复用预连" : "新建连接", sample.rssi,
+                                  sample.connected_sample ? "已连接" : "广播", (long long)sample.age_ms);
+                } else {
+                    event_log_add("dk", 'I', "%s解锁 %s", automatic ? "自动" : "手动",
+                                  hit ? "复用预连" : "新建连接");
+                }
+            }
             result = dk_control(seq, cmd, automatic, action, work_deadline, out, reject_code);
             // A reused link can disappear between the readiness check and host submission.
             if (seq && hit && result == BLE_CTRL_FAIL_BEFORE_TX &&
@@ -1070,6 +1312,8 @@ static byd_ble_result_t run_dk(sequence_t *seq, uint8_t cmd, const ble_auto_requ
             result = BLE_CTRL_CANCELLED;
         }
     }
+    if (!seq && cmd == BYD_CMD_UNLOCK && result == BLE_CTRL_OK)
+        ac_result = unlock_ac(automatic, out->message, NULL, deadline - CLOSE_RESERVE_MS);
     // Suppress a fresh approach pre-connect for the current presence after a command or test.
     uint32_t presence = atomic_load(&observed_presence);
     if (presence) attempted_presence = presence;
@@ -1084,6 +1328,7 @@ static byd_ble_result_t run_dk(sequence_t *seq, uint8_t cmd, const ble_auto_requ
     if (cmd) {
         xSemaphoreTake(progress_mutex, portMAX_DELAY);
         progress.preconn_hit = hit;
+        progress.auto_ac_result = ac_result;
         progress.cached = false;
         progress.last_ms = out->elapsed_ms;
         xSemaphoreGive(progress_mutex);
@@ -1150,26 +1395,114 @@ static void expire_session(int64_t deadline)
     set_stage("idle");
 }
 
-// link_mutex gives the background handshake and the foreground control one owner.
-// The control task waits for a handshake already in progress on that same mutex.
+// A manual read is a single, bounded observation on the preconnect worker.
+// It has no command, presence event, control fallback or retry attached to it.
+bool byd_ble_request_vehicle_read(void)
+{
+    if (xSemaphoreTake(link_mutex, 0) != pdTRUE) return false;
+    unsigned last = atomic_load(&vehicle_read_state);
+    bool ok = last != READ_PENDING && last != READ_CONNECTING && last != READ_LISTENING;
+    if (ok) atomic_store(&vehicle_read_state, READ_PENDING);
+    xSemaphoreGive(link_mutex);
+    if (ok) byd_legacy_preconnect_wake();
+    return ok;
+}
+
+const char *byd_ble_vehicle_read_state(void)
+{
+    static const char *const states[] = {"idle", "pending", "connecting", "listening", "failed", "done"};
+    return states[atomic_load(&vehicle_read_state)];
+}
+
+void byd_ble_vehicle_reset(void)
+{
+    atomic_store(&vehicle_read_state, READ_IDLE);
+    ble_vehicle_reset();
+}
+
+static int64_t service_vehicle_read(unsigned epoch)
+{
+    if (vehicle_operation_current() != VEHICLE_OP_IDLE) {
+        atomic_store(&vehicle_read_state, READ_FAILED);
+        return session.ready ? session.idle_deadline : 0;
+    }
+    atomic_store(&vehicle_read_state, READ_CONNECTING);
+    int64_t deadline = now_ms() + SESSION_MS;
+    byd_legacy_config_status_t cfg;
+    byd_legacy_get_config(&cfg);
+    byd_key_family_t family = byd_key_active(&cfg);
+    bool dk = family == BYD_KEY_DK;
+    if (session.ready && request.dk != dk) close_attempt(deadline);
+    bool can_open = link_available() && !ble_monitor_pairing() && !cancelled(epoch);
+    if (!session.ready && can_open) {
+        ble_vehicle_reset();
+        if (dk) {
+            byd_dk_result_t detail = {0};
+            open_dk_session(deadline - CLOSE_RESERVE_MS, epoch, NULL, &detail);
+        } else if (family == BYD_KEY_LEGACY && cfg.ready && cfg.mode != BYD_CLOUD_ONLY) {
+            byd_legacy_key_t key;
+            attempt_t attempt = {.reason = "ble_not_ready"};
+            if (open_key(&key, &attempt, false)) {
+                request.epoch = epoch;
+                request.dk = false;
+                request.peer.type = key.car_addr_type;
+                memcpy(request.peer.val, key.car_mac, sizeof(request.peer.val));
+                open_session(&key, deadline - CLOSE_RESERVE_MS, &attempt, true);
+                byd_legacy_close_key();
+            }
+            mbedtls_platform_zeroize(&key, sizeof(key));
+        }
+    }
+    if (can_open && reports_available()) {
+        ble_vehicle_after(request.id, now_ms());
+        subscribe_lock(deadline - CLOSE_RESERVE_MS, true);
+        if (reports_available()) {
+            session.idle_deadline = dk ? now_ms() + CAR_OBSERVE_MS :
+                                    step_deadline(session.hard_deadline, CAR_OBSERVE_MS);
+            if (!dk) set_stage("ready");
+            atomic_store(&vehicle_read_state, READ_LISTENING);
+            event_log_add("ble", 'I', "%s 只读门锁，等待车辆上报", dk ? "DK" : "老钥匙");
+            return session.idle_deadline;
+        }
+    }
+    close_attempt(now_ms() + CLOSE_MAX_MS);
+    if (!dk) set_stage("idle");
+    atomic_store(&vehicle_read_state, READ_FAILED);
+    event_log_add("ble", 'W', "读取门锁未建立可用连接");
+    return 0;
+}
+
+// Foreground commands have priority over opening another idle session.
 static int64_t service_preconnect(void)
 {
     unsigned epoch = atomic_load(&disconnect_epoch);
+    // A just-queued lock can still use the warm link. Do not extend the
+    // idle deadline during an unrelated, potentially slow cloud operation.
+    bool foreground = vehicle_operation_current() == VEHICLE_OP_CONTROL;
+    if (!foreground && atomic_exchange(&retire_idle_link, false) && session.ready)
+        session.idle_deadline = 0;
     expire_session(now_ms() + CLOSE_MAX_MS);
-    if (session.ready) return session.idle_deadline;
+    if (atomic_load(&vehicle_read_state) == READ_PENDING) return service_vehicle_read(epoch);
+    if (session.ready) {
+        return foreground && atomic_load(&retire_idle_link) ?
+               step_deadline(session.idle_deadline, 500) : session.idle_deadline;
+    }
     uint32_t pause_generation;
-    uint32_t presence = ble_monitor_preconnect_session(&pause_generation);
+    bool allow_dk;
+    uint32_t presence = ble_monitor_preconnect_session(&pause_generation, &allow_dk);
     if (!presence || presence == attempted_presence || presence == atomic_load(&suppressed_presence) ||
             cancelled(epoch)) return 0;
+    if (vehicle_operation_current() != VEHICLE_OP_IDLE) return now_ms() + 500;
 
     byd_legacy_config_status_t config;
     byd_legacy_get_config(&config);
     if (byd_key_active(&config) == BYD_KEY_DK) {
+        if (!allow_dk) return 0;
         if (!link_available()) return now_ms() + CLOSE_MAX_MS;
         int64_t deadline = now_ms() + SESSION_MS;
         byd_dk_result_t out = {.stage = "connect", .message = "dk_not_configured"};
         byd_ble_result_t result = open_dk_session(deadline - CLOSE_RESERVE_MS, epoch, NULL, &out);
-        if (out.status != BLE_HS_EBUSY) attempted_presence = presence;
+        if (out.status != BLE_HS_EBUSY && !cancelled(epoch)) attempted_presence = presence;
         if (result == BLE_CTRL_OK && atomic_load(&car_connected) && !cancelled(epoch)) {
             return session.idle_deadline;
         }
@@ -1197,7 +1530,7 @@ static int64_t service_preconnect(void)
     mbedtls_platform_zeroize(&key, sizeof(key));
     // The host can reject scan start if Wi-Fi or OTA suspended it after eligibility was checked.
     uint32_t last_pause_generation;
-    uint32_t eligible_presence = ble_monitor_preconnect_session(&last_pause_generation);
+    uint32_t eligible_presence = ble_monitor_preconnect_session(&last_pause_generation, NULL);
     bool scan_deferred = result == BLE_CTRL_FAIL_BEFORE_TX &&
                          (pause_generation != last_pause_generation ||
                           (attempt.rc == BLE_HS_EBUSY && strcmp(attempt.reason, "ble_connect") == 0));
@@ -1234,7 +1567,9 @@ static void preconnect_worker(void *arg)
     for (;;) {
         ulTaskNotifyTake(pdTRUE, wait);
         xSemaphoreTake(link_mutex, portMAX_DELAY);
+        atomic_store(&preconnect_phase, PRECONNECT_RUNNING);
         int64_t next = service_preconnect();
+        atomic_store(&preconnect_phase, PRECONNECT_IDLE);
         xSemaphoreGive(link_mutex);
         int64_t remaining = next - now_ms();
         wait = !next ? portMAX_DELAY : remaining > 0 ? pdMS_TO_TICKS(remaining) + 1 : 0;
@@ -1271,6 +1606,7 @@ bool byd_legacy_pause_preconnect(void)
 static byd_ble_result_t run_legacy(sequence_t *seq, uint8_t cmd, const ble_auto_request_t *automatic, const char *action,
                                     const char **reason, uint8_t *reject_code)
 {
+    const char *ac_result = NULL;
     int64_t start = now_ms();
     int64_t deadline = start + SESSION_MS;
     int64_t work_deadline = deadline - CLOSE_RESERVE_MS;
@@ -1296,8 +1632,7 @@ static byd_ble_result_t run_legacy(sequence_t *seq, uint8_t cmd, const ble_auto_
     }
     bool waited = !seq && xSemaphoreTake(link_mutex, 0) != pdTRUE;
     if (waited) {
-        int64_t remaining = deadline - now_ms();
-        if (remaining <= 0 || xSemaphoreTake(link_mutex, pdMS_TO_TICKS(remaining)) != pdTRUE) {
+        if (!take_foreground_link(deadline)) {
             result = BLE_CTRL_CANCELLED;
             attempt.reason = "ble_radio_busy";
             goto finish;
@@ -1362,6 +1697,8 @@ complete:
         result = BLE_CTRL_CANCELLED;
         attempt.reason = "ble_cancelled";
     }
+    if (!seq && cmd == BYD_CMD_UNLOCK && result == BLE_CTRL_OK)
+        ac_result = unlock_ac(automatic, attempt.reason, &key, work_deadline);
     bool regular_hold = !seq && !byd_extra_command(cmd) && result == BLE_CTRL_OK && config.preconnect;
     if ((regular_hold || keep_link(seq, result)) && !cancelled(epoch) &&
             atomic_load(&car_connected) && now_ms() < session.hard_deadline) {
@@ -1391,6 +1728,7 @@ finish:
     xSemaphoreTake(progress_mutex, portMAX_DELAY);
     progress.busy = false;
     progress.preconn_hit = hit;
+    progress.auto_ac_result = ac_result;
     progress.cached = attempt.cached;
     progress.last_error = result == BLE_CTRL_OK ? "" : *reason;
     progress.last_ms = now_ms() - start;
@@ -1425,9 +1763,16 @@ static void log_step_result(const sequence_t *seq, byd_key_family_t family, byd_
     } else {
         snprintf(detail, sizeof(detail), "cmd=%02X rc=%d %.18s", cmd, result, reason);
     }
-    event_log_add_critical("ctrl", result == BLE_CTRL_OK ? 'I' : 'W',
-                           "%s %s %s %s cached=%d preconn=%d ms=%lld",
+    const char *label = "";
+    if (result == BLE_CTRL_OK) {
+        if (!strcmp(reason, "ble_status_confirmed")) label = "门锁状态已核实 ";
+        else if (!strcmp(reason, "ble_status_mismatch")) label = "门锁状态不符 ";
+        else label = "收到回执，未核实 ";
+    }
+    event_log_add_critical("ctrl", result == BLE_CTRL_OK && !strcmp(reason, "ble_status_confirmed") ? 'I' : 'W',
+                           "%s %s %s %s%s cached=%d preconn=%d ms=%lld",
                            automatic ? "自动" : "实测", byd_key_family_name(family), step_label(cmd),
+                           label,
                            detail, seq->cached, seq->preconn, (long long)elapsed);
 }
 
@@ -1463,7 +1808,7 @@ static byd_ble_result_t execute_plan(byd_key_family_t family, const ble_auto_req
         log_step_result(&seq, family, primary, automatic != NULL, BLE_CTRL_FAIL_BEFORE_TX, 0, *reason, now_ms() - started);
         return BLE_CTRL_FAIL_BEFORE_TX;
     }
-    if (xSemaphoreTake(link_mutex, pdMS_TO_TICKS(SESSION_MS)) != pdTRUE) {
+    if (!take_foreground_link(started + SESSION_MS)) {
         *reason = "ble_radio_busy";
         log_step_result(&seq, family, primary, automatic != NULL, BLE_CTRL_CANCELLED, 0, *reason, now_ms() - started);
         return BLE_CTRL_CANCELLED;
@@ -1481,7 +1826,7 @@ static byd_ble_result_t execute_plan(byd_key_family_t family, const ble_auto_req
     seq.keep = automatic && automatic->window_cmd;
     byd_ble_result_t result = sequence_step(family, &seq, primary, automatic, reason, status);
     // Only the primary result reaches the router, including its pre-TX fallback decision.
-    if (seq.keep && result == BLE_CTRL_OK) {
+    if (seq.keep && result == BLE_CTRL_OK && strcmp(*reason, "ble_status_mismatch")) {
         seq.keep = false;
         vTaskDelay(pdMS_TO_TICKS(AUTO_LOCK_SETTLE_MS));
         sequence_step(family, &seq, automatic->window_cmd, automatic, &extra_reason, &extra_status);
@@ -1533,7 +1878,7 @@ byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_
     uint8_t type = car_addr_type ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
     sequence_t seq = {.epoch = atomic_load(&disconnect_epoch), .probe_type = &type};
     *reason = "ble_radio_busy";
-    if (xSemaphoreTake(link_mutex, pdMS_TO_TICKS(SESSION_MS)) != pdTRUE) return BLE_CTRL_CANCELLED;
+    if (!take_foreground_link(started + SESSION_MS)) return BLE_CTRL_CANCELLED;
 
     // Close directly, without expiring a cached idle link as suspect or advancing
     // disconnect_epoch (which also scopes the normal preconnect auth cooldown).
@@ -1566,13 +1911,14 @@ byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_
 
 void byd_legacy_ble_init(void)
 {
+    ble_vehicle_reset();
     events = xQueueCreate(16, sizeof(link_event_t));
     closed = xSemaphoreCreateBinary();
     written = xSemaphoreCreateBinary();
     progress_mutex = xSemaphoreCreateMutex();
     link_mutex = xSemaphoreCreateMutex();
     configASSERT(events && closed && written && progress_mutex && link_mutex);
-    BaseType_t created = xTaskCreate(preconnect_worker, "byd_preconn", 4096, NULL, 4, &preconnect_task);
+    BaseType_t created = xTaskCreate(preconnect_worker, "byd_preconn", 4096, NULL, 3, &preconnect_task);
     configASSERT(created == pdPASS);
 }
 

@@ -93,6 +93,7 @@ esp_err_t byd_legacy_clear_gatt(void)
 
 void byd_legacy_store_init(void)
 {
+    key_store_init();
     mutex = xSemaphoreCreateMutex();
     configASSERT(mutex);
     selftest_ok = byd_legacy_selftest();
@@ -107,7 +108,7 @@ void byd_legacy_store_init(void)
     const stored_config_t defaults = { .mode = BYD_BLE_ONLY };
 #endif
     config = defaults;
-    if (nvs_open("qcby_byd", NVS_READONLY, &nvs) == ESP_OK) {
+    if (key_store_ready() && nvs_open("qcby_byd", NVS_READONLY, &nvs) == ESP_OK) {
         size_t size = sizeof(config);
         if (nvs_get_blob(nvs, "config_v1", &config, &size) != ESP_OK || size != sizeof(config) ||
                 config.mode > BYD_CLOUD_ONLY || config.car_addr_type > 1 || config.has_pwd > 1) {
@@ -142,29 +143,18 @@ void byd_legacy_get_config(byd_legacy_config_status_t *out)
         snprintf(out->car_mac, sizeof(out->car_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
                  mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
     }
-    out->ready = selftest_ok && out->car_mac[0] && out->has_uid && out->has_pwd;
+    out->ready = key_store_ready() && selftest_ok && out->car_mac[0] && out->has_uid && out->has_pwd;
     xSemaphoreGive(mutex);
 }
 
-static esp_err_t write_config(const stored_config_t *next)
+static esp_err_t save_config(const stored_config_t *next, int enabled, bool activate)
 {
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open("qcby_byd", NVS_READWRITE, &nvs);
-    if (err != ESP_OK) return err;
-    err = nvs_set_blob(nvs, "config_v1", next, sizeof(*next));
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
-    return err;
-}
-
-static esp_err_t save_config(const stored_config_t *next)
-{
-    // One NVS entry keeps a multi-field update together across a reset.
-    if (memcmp(&config, next, sizeof(config)) == 0) return ESP_OK;
-    esp_err_t err = write_config(next);
+    esp_err_t err = byd_key_commit_legacy(next, sizeof(*next), enabled, activate);
     if (err == ESP_OK) {
+        if (memcmp(&config, next, sizeof(config)) || (enabled >= 0 && preconnect != enabled))
+            ++legacy_config_revision;
         config = *next;
-        ++legacy_config_revision;
+        if (enabled >= 0) preconnect = enabled;
     }
     return err;
 }
@@ -173,35 +163,14 @@ esp_err_t byd_legacy_set_car_addr_type(uint8_t addr_type)
 {
     if (addr_type > 1) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(mutex, portMAX_DELAY);
+    stored_config_t next = config;
+    next.car_addr_type = addr_type;
     esp_err_t err = in_use ? ESP_ERR_INVALID_STATE : ESP_OK;
-    if (err == ESP_OK && config.car_addr_type != addr_type) {
-        stored_config_t next = config;
-        next.car_addr_type = addr_type;
-        err = clear_gatt_locked();
-        if (err == ESP_OK) {
-            err = save_config(&next);
-            // A failed commit can leave the new entry in flash while RAM is unchanged.
-            if (err != ESP_OK && write_config(&config) != ESP_OK) {
-                ESP_LOGE("byd_legacy", "Could not restore previous car address type");
-            }
-        }
-        mbedtls_platform_zeroize(&next, sizeof(next));
-    }
+    if (err == ESP_OK && config.car_addr_type != addr_type) err = clear_gatt_locked();
+    if (err == ESP_OK) err = save_config(&next, -1, true);
+    mbedtls_platform_zeroize(&next, sizeof(next));
     xSemaphoreGive(mutex);
     if (err == ESP_OK) byd_legacy_disconnect();
-    return err;
-}
-
-static esp_err_t save_preconnect(bool enabled)
-{
-    if (enabled == preconnect) return ESP_OK;
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open("qcby_byd", NVS_READWRITE, &nvs);
-    if (err != ESP_OK) return err;
-    err = nvs_set_u8(nvs, PRECONNECT_KEY, enabled);
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
-    if (err == ESP_OK) preconnect = enabled;
     return err;
 }
 
@@ -261,13 +230,33 @@ static bool apply_field(stored_config_t *next, const char *key, const char *valu
 
 esp_err_t byd_legacy_update_config(char *body)
 {
+    return byd_legacy_update_checked(body, NULL);
+}
+
+esp_err_t byd_legacy_update_checked(char *body, const key_write_check_t *check)
+{
     xSemaphoreTake(mutex, portMAX_DELAY);
     if (in_use) {
         xSemaphoreGive(mutex);
         return ESP_ERR_INVALID_STATE;
     }
-    stored_config_t next = config;
     bool enabled = preconnect;
+    bool checked = check && check->id[0];
+    // Prefix the verified form so that a dropped HTTP header fails closed.
+    // Ordinary firmware-page preference saves explicitly keep the selection.
+    bool keep_selection = !strncmp(body, "keep_selection=1\n", 17);
+    if (keep_selection) body += 17;
+    if (checked) {
+        if (keep_selection || strncmp(body, "verify=1\n", 9)) {
+            xSemaphoreGive(mutex);
+            return ESP_ERR_INVALID_ARG;
+        }
+        body += 9;
+    }
+    stored_config_t next = config;
+    static const char *const names[] = {"mode", "car_mac", "car_addr_type", "uid11", "pwd14", "preconnect"};
+    unsigned seen = 0;
+    bool supplied_uid = false, supplied_pwd = false;
     esp_err_t err = ESP_OK;
     char *save = NULL;
     for (char *line = strtok_r(body, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
@@ -277,6 +266,15 @@ esp_err_t byd_legacy_update_config(char *body)
             break;
         }
         *value++ = '\0';
+        unsigned field = 0;
+        while (field < 6 && strcmp(line, names[field])) ++field;
+        if (field == 6 || (seen & (1u << field))) {
+            err = ESP_ERR_INVALID_ARG;
+            break;
+        }
+        seen |= 1u << field;
+        if (!strcmp(line, "uid11")) supplied_uid = *value != 0;
+        if (!strcmp(line, "pwd14")) supplied_pwd = *value != 0;
         if (strcmp(line, "preconnect") == 0 && (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)) {
             enabled = value[0] == '1';
         } else if (!apply_field(&next, line, value)) {
@@ -284,6 +282,18 @@ esp_err_t byd_legacy_update_config(char *body)
             break;
         }
     }
+    // Preferences alone must not silently switch away from DK. Previous
+    // provisioners also send both credentials when requesting activation.
+    bool activate = !keep_selection && supplied_uid && supplied_pwd && (seen & 2u);
+    if (err == ESP_OK && checked) {
+        char args[40];
+        snprintf(args, sizeof(args), "%s|%d|%.11s", mode_names[next.mode], enabled, (const char *)next.uid11);
+        if (seen != 0x3f || !activate || !selftest_ok || next.mode == BYD_CLOUD_ONLY ||
+                !key_write_matches(check, "legacy", next.car_mac, next.car_addr_type, args,
+                                   next.pwd14, sizeof(next.pwd14))) err = ESP_ERR_INVALID_ARG;
+        mbedtls_platform_zeroize(args, sizeof(args));
+    }
+    if (!seen) err = ESP_ERR_INVALID_ARG;
     bool car_changed = next.car_addr_type != config.car_addr_type ||
                        memcmp(next.car_mac, config.car_mac, sizeof(config.car_mac)) != 0;
     bool invalidate = car_changed || (next.mode == BYD_CLOUD_ONLY && config.mode != BYD_CLOUD_ONLY) ||
@@ -294,13 +304,9 @@ esp_err_t byd_legacy_update_config(char *body)
         err = clear_gatt_locked();
     }
     if (err == ESP_OK) {
-        err = save_config(&next);
-        if (err == ESP_OK && invalidate) byd_legacy_disconnect();
-    }
-    if (err == ESP_OK) {
         bool was_enabled = preconnect;
-        err = save_preconnect(enabled);
-        if (err == ESP_OK && was_enabled && !enabled) byd_legacy_disconnect();
+        err = save_config(&next, enabled, activate);
+        if (err == ESP_OK && (invalidate || (was_enabled && !enabled))) byd_legacy_disconnect();
     }
     mbedtls_platform_zeroize(&next, sizeof(next));
     xSemaphoreGive(mutex);
@@ -325,7 +331,7 @@ esp_err_t byd_legacy_clear(bool seed, bool credentials)
             memset(next.uid11, 0, sizeof(next.uid11));
             memset(next.pwd14, 0, sizeof(next.pwd14));
             next.has_pwd = 0;
-            err = save_config(&next);
+            err = save_config(&next, -1, false);
         }
     }
     xSemaphoreGive(mutex);
@@ -336,7 +342,7 @@ esp_err_t byd_legacy_open_key(byd_legacy_key_t *key, bool manual_probe)
 {
     xSemaphoreTake(mutex, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (!in_use && selftest_ok && has_car(&config) && has_uid(&config) &&
+    if (!in_use && key_store_ready() && selftest_ok && has_car(&config) && has_uid(&config) &&
             config.has_pwd && (manual_probe || config.mode != BYD_CLOUD_ONLY)) {
         key->car_addr_type = config.car_addr_type;
         memcpy(key->car_mac, config.car_mac, sizeof(key->car_mac));

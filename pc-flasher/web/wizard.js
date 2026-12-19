@@ -5,7 +5,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const state = {step: 1, busy: false, refreshing: false, closed: false, bundles: [],
   port: "", board: null, chip: "", bundle: "", autoTried: new Set(), ssid: "", result: null,
   lanUser: "admin", qrPoll: null, qrApplied: false, fromStep4: false, dkMaterial: null,
-  dkBoard: null};
+  dkBoard: null, keyMac: {legacy: "", dk: ""}, keyTab: "legacy"};
 
 async function api(path, body) {
   const options = {cache: "no-store", mode: "same-origin"};
@@ -44,6 +44,7 @@ function updateControls() {
   $("flash").disabled = locked || !state.bundle;
   $("copy-code").disabled = locked || !state.result?.lanCode;
   $("firmware").disabled = locked;
+  for (const field of $("key-form").querySelectorAll("input,select")) field.disabled = locked;
   if ($("key-lan-group")) $("key-lan-group").hidden = $("key-hotspot").checked;
 }
 
@@ -364,13 +365,14 @@ function clearPushResult() {
 
 function showKeyFamily(family) {
   const isDk = family === "dk";
+  state.keyTab = family;
   $("key-family").value = family;
   $("key-family-tag").textContent = isDk ? "新钥匙 (DK)" : "老钥匙 (Legacy)";
   $("key-heading").textContent = isDk ? "核对新钥匙与目标开发板" : "核对老钥匙三要素与目标开发板";
   $("legacy-key-fields").hidden = $("legacy-key-fields").disabled = isDk;
   $("dk-key-fields").hidden = $("dk-key-fields").disabled = !isDk;
   $("legacy-ble-option").hidden = isDk;
-  $("push-key").textContent = isDk ? "一键写入新钥匙到开发板（无需 bydseed.bin）" : "一键写入开发板并验证 ✓";
+  $("push-key").textContent = isDk ? "写入并核对 DK 新钥匙" : "写入并核对老钥匙";
   clearPushResult();
 }
 
@@ -391,7 +393,7 @@ function applyDkMaterial(material) {
   state.dkMaterial = material.dk ? material : null;
   $("key-mac").value = material.carMac || "";
   $("dk-key-slot").value = material.keySlot ?? "";
-  $("dk-address-type").value = "0";
+  // Address type is a local choice and is never reset by a scan.
   $("dk-key").value = "";
   $("dk-manual").open = !state.dkMaterial;
   showKeyFamily("dk");
@@ -448,17 +450,30 @@ function renderQrState(snap) {
       applyDkMaterial(m);
     } else if (family === "legacy") {
       showKeyFamily("legacy");
-      if (m.carMac) $("key-mac").value = m.carMac;
-      if (m.ownerPhone) $("key-phone").value = m.ownerPhone;
-      if (m.password28Hex) $("key-pwd").value = m.password28Hex;
+      $("key-mac").value = m.carMac || "";
+      $("key-phone").value = m.ownerPhone || "";
+      $("key-pwd").value = m.password28Hex || "";
       renderPhoneCands(m.phoneCandidates || []);
-      message(m.ownerPhone
-        ? "扫码成功！已自动回填老钥匙三要素，点击下方按钮即可一键写入开发板。"
-        : "已回填车机 MAC 与蓝牙密码；请手动补填 11 位车主手机号后写入开发板。");
+      message(m.ownerPhone && m.carMac
+        ? "已回填老钥匙资料，请核对后写入开发板。"
+        : "扫码资料不完整，请补齐车机 MAC 和车主手机号再写入。");
+    } else {
+      clearScannedKeys();
+      message(snap.message || "未获取可直接写入的钥匙资料。", true);
     }
   } else if (snap.state === "error" || snap.state === "idle") {
     stopQrPoll();
   }
+}
+
+function clearScannedKeys() {
+  state.dkMaterial = null;
+  state.keyMac = {legacy: "", dk: ""};
+  for (const id of ["key-mac", "key-phone", "key-pwd", "dk-key", "dk-key-slot"]) $(id).value = "";
+  renderPhoneCands([]);
+  $("dk-manual").open = true;
+  renderDkKeyStatus();
+  clearPushResult();
 }
 
 async function startQr() {
@@ -466,11 +481,7 @@ async function startQr() {
   state.qrApplied = false;
   clearPushResult();
   $("qr-diagnostics").open = false;
-  if (state.dkMaterial) {
-    state.dkMaterial = null;
-    $("dk-manual").open = true;
-    renderDkKeyStatus();
-  }
+  clearScannedKeys();
   const snap = await api("qr/start", {});
   renderQrState(snap);
   if (snap.material || snap.state === "error" || snap.state === "idle") return;
@@ -497,6 +508,7 @@ async function cancelQr() {
 }
 
 async function pushKey() {
+  if (state.qrPoll) throw new Error("请等待本次扫码完成，或先取消扫码。");
   clearPushResult();
   const ip = $("key-hotspot").checked ? "192.168.4.1" : $("key-board-ip").value.trim();
   const lanCode = $("key-hotspot").checked ? "" : $("key-board-code").value.trim();
@@ -512,7 +524,7 @@ async function pushKey() {
       protocol: material?.protocol ?? 1,
       expireTime: material?.expireTime ?? null,
     });
-    $("push-result").textContent = `新钥匙已写入开发板并启用。 ${res.message}`;
+    $("push-result").textContent = `DK 已保存并核对，已启用 · 槽位 ${res.keySlot} · ${res.carAddrType === 1 ? "Random" : "Public"}。尚未测试本次车机鉴权，未发送控车指令。`;
     $("push-result").hidden = false;
     state.dkBoard = {ip, lanCode};
     $("open-dk-admin").href = `http://${ip}/`;
@@ -523,17 +535,14 @@ async function pushKey() {
     ip,
     lanCode,
     carMac,
+    carAddrType: Number($("legacy-address-type").value),
     ownerPhone: $("key-phone").value.trim(),
     password28Hex: $("key-pwd").value.trim(),
     bleOnly: $("key-ble-only").checked,
   });
-  const seedHint = res.seedUploaded ? "（已自动补传通用 bydseed.bin）"
-    : res.seedMode === "builtin" ? "（固件已内置密钥派生，无需 bydseed.bin）"
-    : "（板端种子表已就绪，跳过重传）";
   const box = $("push-result");
-  box.textContent = `老钥匙已写入开发板并验证就绪！模式：${res.mode}${seedHint}`;
+  box.textContent = `老钥匙已保存并核对，已启用 · ${res.carAddrType === 1 ? "Random" : "Public"} · ${res.mode === "ble_only" ? "仅蓝牙" : "蓝牙优先"}。尚未测试车机鉴权，未发送控车指令。`;
   box.hidden = false;
-  message("老钥匙已成功写入开发板并校验通过，可以拿到车上无感解锁了！");
 }
 
 async function testDkAuth() {
@@ -548,6 +557,7 @@ async function testDkAuth() {
     const elapsed = Number.isFinite(res.elapsedMs) ? ` · ${res.elapsedMs} ms` : "";
     const detail = [res.stage, res.message].filter(Boolean).join(" · ");
     result.textContent = `${res.ok ? "新钥匙鉴权通过" : "新钥匙鉴权失败"}${detail ? `（${detail}${elapsed}）` : ""}`;
+    result.textContent += "。本次仅测试鉴权，未发送控车指令。";
     result.classList.toggle("error", !res.ok);
   } catch (error) {
     result.textContent = error.message;
@@ -635,11 +645,15 @@ button("back-qr", async () => {
   else await back();
 });
 $("key-hotspot").addEventListener("change", updateControls);
-$("key-family").addEventListener("change", () => showKeyFamily($("key-family").value));
+$("key-family").addEventListener("change", () => {
+  state.keyMac[state.keyTab] = $("key-mac").value;
+  showKeyFamily($("key-family").value);
+  $("key-mac").value = state.keyMac[state.keyTab];
+});
 $("dk-key").addEventListener("input", renderDkKeyStatus);
 $("dk-key-slot").addEventListener("input", renderDkKeyStatus);
 $("key-form").addEventListener("input", () => {
-  if (state.dkBoard) clearPushResult();
+  clearPushResult();
 });
 $("show-key-pwd").addEventListener("click", () => {
   const show = $("key-pwd").type === "password";

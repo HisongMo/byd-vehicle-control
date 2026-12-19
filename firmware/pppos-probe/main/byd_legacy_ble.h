@@ -55,6 +55,7 @@ typedef struct {
     const char *stage;
     const char *last_channel;
     const char *last_error;
+    const char *auto_ac_result; // Optional follow-up, separate from the door result.
     int64_t last_ms;
     bool busy;
     bool connected, authenticated, preconn_hit, cached;
@@ -66,6 +67,9 @@ static inline bool byd_legacy_may_fallback(byd_legacy_mode_t mode, byd_ble_resul
 }
 
 void byd_legacy_ble_init(void);
+bool byd_ble_request_vehicle_read(void);
+const char *byd_ble_vehicle_read_state(void);
+void byd_ble_vehicle_reset(void);
 void byd_legacy_ble_host_ready(void);
 void byd_legacy_ble_host_reset(void);
 struct ble_gap_disc_desc;

@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "probe.c" "local_ota.c" "vehicle_status.c" "usb_provision.c" "local_admin.c" "local_http.c" "vehicle_operation.c" "local_wifi.c" "vehicle_control.c"
-         "ble_proximity.c" "ble_monitor.c" "event_log.c"
-         "byd_legacy_table.c" "byd_legacy_crypto.c" "byd_legacy_frames.c" "byd_legacy_ble.c"
+         "ble_proximity.c" "ble_monitor.c" "ble_vehicle.c" "event_log.c"
+         "key_store.c" "byd_legacy_table.c" "byd_legacy_crypto.c" "byd_legacy_frames.c" "byd_legacy_ble.c"
          "byd_ble_dk.c" "byd_ble_dk_codec.c"
     PRIV_REQUIRES app_update bootloader_support bt esp_app_format esp_coex esp_driver_gpio esp_driver_uart
                   esp_driver_usb_serial_jtag esp_event esp_http_client esp_http_server

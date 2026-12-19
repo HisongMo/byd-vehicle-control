@@ -11,12 +11,16 @@ internal class LegacyKeyConfig private constructor(
     val mac: String,
     private val phone: String,
     private val password: String,
-    val mode: LegacyMode
+    val mode: LegacyMode,
+    val addrType: Int
 ) {
-    fun requestBody(): ByteArray = buildString {
-        append("mode=${mode.wireValue}\n")
-        append("car_mac=$mac\ncar_addr_type=0\n")
-        append("uid11=$phone\npwd14=$password\npreconnect=1\n")
+    fun verificationText(addr: Int, preconnect: Boolean): String =
+        "qcby-key-v1|legacy|$mac|$addr|${mode.wireValue}|${if (preconnect) 1 else 0}|$phone|${password.lowercase(Locale.ROOT)}"
+
+    fun requestBody(addr: Int, preconnect: Boolean): ByteArray = buildString {
+        append("verify=1\nmode=${mode.wireValue}\n")
+        append("car_mac=$mac\ncar_addr_type=$addr\n")
+        append("uid11=$phone\npwd14=$password\npreconnect=${if (preconnect) 1 else 0}\n")
     }.toByteArray(Charsets.US_ASCII)
 
     companion object {
@@ -29,7 +33,7 @@ internal class LegacyKeyConfig private constructor(
             val raw = input.trim()
             if (!compactMac.matches(raw) && !separatedMac.matches(raw)) return null
             val hex = raw.replace(":", "").replace("-", "").uppercase(Locale.ROOT)
-            if (hex == "000000000000") return null
+            if (hex == "000000000000" || hex == "FFFFFFFFFFFF") return null
             return hex.chunked(2).joinToString(":")
         }
 
@@ -37,11 +41,12 @@ internal class LegacyKeyConfig private constructor(
 
         fun validPassword(input: String): Boolean = passwordPattern.matches(input)
 
-        fun fromInput(mac: String, phone: String, password: String, mode: LegacyMode): LegacyKeyConfig {
+        fun fromInput(mac: String, phone: String, password: String, mode: LegacyMode, addrType: Int = -1): LegacyKeyConfig {
+            require(addrType in -1..1) { "车机地址类型无效。" }
             val canonicalMac = normalizeMac(mac) ?: throw IllegalArgumentException("请输入有效的车机 MAC 地址。")
             require(validPhone(phone)) { "请补填车主 11 位手机号。" }
             require(validPassword(password)) { "请输入 28 位十六进制蓝牙密码。" }
-            return LegacyKeyConfig(canonicalMac, phone, password.uppercase(Locale.ROOT), mode)
+            return LegacyKeyConfig(canonicalMac, phone, password.uppercase(Locale.ROOT), mode, addrType)
         }
     }
 }

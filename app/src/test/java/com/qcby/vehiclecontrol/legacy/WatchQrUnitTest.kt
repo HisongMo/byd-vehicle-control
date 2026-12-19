@@ -94,6 +94,20 @@ object WatchQrUnitTest {
         for (invalid in listOf("abc", "aa bb", "zz", "00".repeat(33))) {
             check(WatchKeyExtractor.extract(JSONObject().put("dk", invalid), null)?.family == "unknown")
         }
+        val stale = JSONObject().put("carMac", "02:00:00:00:00:02").put("keySlot", 7).put("authBluetoothProtocol", 1)
+        val issuing = JSONObject().put("carMac", "02:00:00:00:00:03").put("keySlot", 9).put("dk", secret)
+            .put("authBluetoothProtocol", 0)
+        for (previous in listOf(stale, JSONObject(stale.toString()).put("carMac", issuing.getString("carMac")))) {
+            val chosen = checkNotNull(WatchKeyExtractor.extract(previous, issuing))
+            check(chosen.carMac == "02:00:00:00:00:03" && chosen.keySlot == 9 && chosen.protocol == 0)
+        }
+        val partial = checkNotNull(WatchKeyExtractor.extract(stale, JSONObject().put("dk", secret)))
+        check(partial.carMac.isEmpty() && partial.keySlot == null)
+        val siblingData = JSONObject().put("vehicles", org.json.JSONArray().put(stale).put(
+            JSONObject().put("dk", secret).put("carMac", issuing.getString("carMac"))))
+        check(checkNotNull(WatchKeyExtractor.extract(null, siblingData)).keySlot == null)
+        val conflict = checkNotNull(WatchKeyExtractor.extract(issuing, JSONObject().put("dk", "aa")))
+        check(conflict.family == "conflict" && conflict.dkHex.isEmpty() && !conflict.diagnosticsJson.contains(secret))
         vehicle.remove("watchBlueToothKeyStatInfo")
         val legacy = checkNotNull(WatchKeyExtractor.extract(vehicle, status))
         check(legacy.family == "legacy" && legacy.password28Hex == password && legacy.ownerPhone == "13812345678")

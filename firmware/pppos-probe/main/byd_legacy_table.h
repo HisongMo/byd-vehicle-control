@@ -3,6 +3,7 @@
 #include "byd_legacy_ble.h"
 #include "byd_legacy_crypto.h"
 #include "esp_err.h"
+#include "key_store.h"
 
 #define BYD_SEED_SIZE 0
 
@@ -32,6 +33,9 @@ esp_err_t byd_legacy_clear_gatt(void);
 const char *byd_legacy_mode_name(byd_legacy_mode_t mode);
 void byd_legacy_get_config(byd_legacy_config_status_t *out);
 esp_err_t byd_legacy_update_config(char *body);
+esp_err_t byd_legacy_update_checked(char *body, const key_write_check_t *check);
+// Called with the legacy mutex held. The DK module owns the family selector.
+esp_err_t byd_key_commit_legacy(const void *data, size_t len, int preconnect, bool activate);
 esp_err_t byd_legacy_clear(bool seed, bool credentials);
 esp_err_t byd_legacy_open_key(byd_legacy_key_t *key, bool manual_probe);
 void byd_legacy_close_key(void);

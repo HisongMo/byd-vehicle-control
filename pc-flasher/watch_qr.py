@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -772,15 +773,16 @@ def parse_expire_ms(raw: Any) -> int | None:
     return parse_uint(raw, 2**53 - 1)
 
 
-def _watch_records(payload: Any):
-    pending = [payload]
+def _watch_paths(payload: Any):
+    pending = [(payload, ())]
     while pending:
-        node = pending.pop()
+        node, parents = pending.pop()
         if isinstance(node, dict):
-            yield node
-            pending.extend(reversed(node.values()))
+            path = (node, *parents)
+            yield path
+            pending.extend((child, path) for child in reversed(node.values()))
         elif isinstance(node, list):
-            pending.extend(reversed(node))
+            pending.extend((child, parents) for child in reversed(node))
 
 
 def _first_watch_value(records, keys, parse):
@@ -798,29 +800,48 @@ def _watch_text(raw: Any) -> str:
 
 
 def extract_watch_material(vehicle_info: Any, blue_info: Any) -> dict[str, Any]:
-    vehicle = list(_watch_records(vehicle_info))
-    blue = list(_watch_records(blue_info))
+    vehicle_paths = list(_watch_paths(vehicle_info))
+    blue_paths = list(_watch_paths(blue_info))
+    vehicle = [path[0] for path in vehicle_paths]
+    blue = [path[0] for path in blue_paths]
     records = vehicle + blue
 
-    # Prefer the issuing record for DK details, then the rest of that response.
-    dk = ""
-    dk_records = records
-    for source, other in ((vehicle, blue), (blue, vehicle)):
-        for record in source:
-            dk = _first_watch_value([record], DK_KEYS, normalize_dk) or ""
-            if dk:
-                dk_records = [record] + [entry for entry in source if entry is not record] + other
+    # A nested DK may rely on its parent. Do not mix fields from an
+    # unrelated response, and stop on conflicting issuances.
+    issuance = [path for path in vehicle_paths + blue_paths if any(normalize_dk(path[0].get(k)) for k in DK_KEYS)]
+    issuers = [path[0] for path in issuance]
+    secrets_seen = {v for r in issuers for k in DK_KEYS if (v := normalize_dk(r.get(k)))}
+    dk = next(iter(secrets_seen), "")
+    parents = []
+    for owner, *ancestors in issuance:
+        own_mac = _first_watch_value([owner], MAC_KEYS, normalize_dk_mac)
+        own_vin = _first_watch_value([owner], VIN_KEYS, _watch_text)
+        for ancestor in ancestors:
+            mac = _first_watch_value([ancestor], MAC_KEYS, normalize_dk_mac)
+            vin = _first_watch_value([ancestor], VIN_KEYS, _watch_text)
+            if (own_mac and mac and own_mac != mac) or (own_vin and vin and own_vin != vin):
                 break
-        if dk:
-            break
+            parents.append(ancestor)
+    conflict = len(secrets_seen) > 1
+
+    def issued(keys, parse):
+        nonlocal conflict
+        if not issuers:
+            return _first_watch_value(records, keys, parse)
+        supplied = [r[k] for r in issuers for k in keys if k in r and r[k] is not None and r[k] != ""]
+        raw = supplied or [r[k] for r in parents for k in keys if k in r]
+        choices = {value for v in raw if (value := parse(v)) is not None and value != ""}
+        if len(choices) > 1:
+            conflict = True
+        return next(iter(choices), None)
 
     byte_value = lambda raw: parse_uint(raw, 255)
-    slot = _first_watch_value(dk_records, SLOT_KEYS, byte_value)
-    protocol = _first_watch_value(dk_records, PROTO_KEYS, byte_value)
+    slot = issued(SLOT_KEYS, byte_value)
+    protocol = issued(PROTO_KEYS, byte_value)
     reports_dk = any(byte_value(record.get(key)) == 1 for record in records for key in PROTO_KEYS)
     if not dk and reports_dk:
         protocol = 1
-    protocol_state = _first_watch_value(dk_records, STATE_KEYS, byte_value)
+    protocol_state = _first_watch_value(issuers + records, STATE_KEYS, byte_value)
     pwd = _first_watch_value(records, PWD_KEYS, lambda raw: resolve_pwd28_hex(_watch_text(raw))) or ""
     dk_fields = [record[key] for record in records for key in DK_KEYS if key in record]
     empty_dk = any(value is None or (isinstance(value, str) and value.strip().lower() in ("", "null"))
@@ -835,12 +856,14 @@ def extract_watch_material(vehicle_info: Any, blue_info: Any) -> dict[str, Any]:
         family = "unknown"
 
     parse_mac = normalize_dk_mac if dk else lambda raw: normalize_mac(_watch_text(raw))
-    mac = _first_watch_value(dk_records, MAC_KEYS, parse_mac) or ""
-    expiry = _first_watch_value(dk_records, EXPIRY_KEYS, parse_expire_ms)
-    expiry_text = _first_watch_value(dk_records, EXPIRY_KEYS, lambda raw: (
+    mac = issued(MAC_KEYS, parse_mac) or ""
+    expiry = issued(EXPIRY_KEYS, lambda x: parse_expire_ms(x) or None)
+    expiry_text = issued(EXPIRY_KEYS, lambda raw: (
         raw.strip() if isinstance(raw, str) and re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}[Tt 0-9:.+Zz-]*", raw.strip())
         else ""
     )) if expiry is None else None
+    if conflict:
+        return {"keyFamily": "conflict", "family": "conflict", "diagnostics": {"keyFamily": "conflict"}}
     direct_phone = _first_watch_value(
         records, PHONE_KEYS, lambda raw: re.sub(r"\D+", "", str(raw)) if type(raw) in (str, int) else ""
     )
@@ -876,7 +899,7 @@ def extract_watch_material(vehicle_info: Any, blue_info: Any) -> dict[str, Any]:
         "dk": dk,
         "dkHexLen": len(dk),
         "keySlot": slot,
-        "protocol": (protocol or 1) if dk else protocol,
+        "protocol": 1 if dk and protocol is None else protocol,
         "expireTime": expiry,
         "expireTimeText": expiry_text,
         "modelName": _first_watch_value(records, MODEL_KEYS, _watch_text),
@@ -1090,6 +1113,7 @@ class WatchQrSessionManager:
                         "dk": "扫码成功！已自动获取新钥匙资料，请核对后一键写入开发板。",
                         "legacy": "扫码成功！已自动获取老钥匙资料，请核对后一键写入开发板。",
                         "dk_unissued": DK_UNISSUED_MESSAGE,
+                        "conflict": "检测到相互冲突的钥匙资料，已停止回填。请确认车辆后重新扫码。",
                         "unknown": "授权已确认，但云端未返回可用蓝牙钥匙资料，请先在官方 App 开通蓝牙钥匙后再试。",
                     }
                     message = messages[family]
@@ -1129,10 +1153,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "禁止重定向", headers, fp)
 
 
+class BoardDisconnected(RuntimeError):
+    """A write may have reached the board before its response was lost."""
+
+
 def _board_request(ip: str, path: str, lan_code: str, method: str = "GET", body: bytes | None = None,
-                   content_type: str | None = None, timeout: float = 15.0) -> dict[str, Any]:
+                   content_type: str | None = None, timeout: float = 15.0,
+                   write_check: str | None = None) -> dict[str, Any]:
     host = _validate_private_ipv4(ip)
     headers = {"X-QCBY-Local": "1"}
+    if write_check:
+        headers["X-QCBY-Write"] = write_check
     if host != "192.168.4.1":
         if not (lan_code or "").strip():
             raise ValueError("局域网模式必须填写开发板访问口令。")
@@ -1144,19 +1175,97 @@ def _board_request(ip: str, path: str, lan_code: str, method: str = "GET", body:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-            return json.loads(raw) if raw.startswith("{") else {"ok": True}
+            raw = resp.read(65537)
+            if len(raw) > 65536:
+                raise RuntimeError("开发板响应过长，无法确认结果。")
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise RuntimeError("开发板响应异常，无法确认结果。")
+            return parsed
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
-            raise ValueError("开发板拒绝访问（HTTP 401）：请核对局域网访问口令。") from exc
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", errors="replace").strip()[:120]
-        except Exception:
-            pass
-        raise RuntimeError(f"开发板返回 HTTP {exc.code}{('：' + detail) if detail else ''}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"无法连接开发板 http://{host}/：{exc}") from exc
+            raise ValueError("开发板拒绝访问，请核对局域网访问口令。") from exc
+        # Never relay a device's raw response. It may echo submitted credentials.
+        raise RuntimeError(f"开发板拒绝请求（HTTP {exc.code}），请核对配置和固件。") from exc
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError("开发板响应无效，无法确认结果。") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise BoardDisconnected("未收到完整回包，请检查开发板网络。") from exc
+
+
+def check_write_support(status, *, submitted=False):
+    if status.get("keyStorageReady") is False:
+        raise RuntimeError("开发板钥匙存储待恢复，请重启开发板并检查状态。")
+    if (type(status.get("keyWriteVersion")) is not int or status["keyWriteVersion"] != 1
+            or status.get("keyStorageReady") is not True):
+        if submitted:
+            raise RuntimeError("本次已提交，但缺少有效校验回包。请核对板上配置。")
+        raise RuntimeError("当前固件不支持写入校验，请先升级开发板至 v2.3.0 或更新版本。未发送钥匙。")
+
+
+def resolve_address_type(requested, current, mac):
+    if type(requested) is int and requested in (0, 1):
+        return requested
+    if type(requested) is not int or requested != -1:
+        raise ValueError("车机地址类型无效。")
+    if not isinstance(current, dict) or type(current.get("carMac")) is not str:
+        raise RuntimeError("无法读取原车机地址，请确认开发板配置。")
+    if current["carMac"].upper() != mac:
+        return 0
+    addr = current.get("carAddrType")
+    if type(addr) is not int or addr not in (0, 1):
+        raise RuntimeError("无法读取原车机地址类型，请明确选择 Public 或 Random。")
+    return addr
+
+
+def verified_key_write(ip, lan_code, family, payload, content_type, canonical, expected):
+    write_id = secrets.token_hex(16)
+    tag = hmac.new(write_id.encode("ascii"), canonical.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def verify(reply, full_status):
+        if not isinstance(reply, dict):
+            raise RuntimeError("未确认写入，开发板回包格式异常。")
+        check_write_support(reply, submitted=True)
+        record = reply.get(family) if full_status else reply
+        if (reply.get("keyWriteId") != write_id or reply.get("keyFamily") != family
+                or full_status and reply.get("activeKey") != family
+                or not full_status and family == "legacy" and reply.get("ok") is not True
+                or not isinstance(record, dict)):
+            raise RuntimeError("未确认本次写入或钥匙未启用，请核对开发板当前配置。")
+        for key, value in expected.items():
+            if key not in record or type(record[key]) is not type(value) or record[key] != value:
+                raise RuntimeError(f"开发板回读不一致（{key}），未确认写入，请核对当前配置。")
+
+    try:
+        receipt = _board_request(ip, f"/api/{family}/config", lan_code, method="POST", body=payload,
+                                 content_type=content_type, timeout=15.0, write_check=f"{write_id}.{tag}")
+    except BoardDisconnected:
+        # Query exactly once. A matching fresh receipt also resolves a lost reply.
+        pass
+    else:
+        verify(receipt, False)
+    try:
+        after = _board_request(ip, "/api/status", lan_code, timeout=10.0)
+    except (ValueError, RuntimeError) as exc:
+        raise RuntimeError("已提交写入，状态回读失败，结果待确认。未自动重发。") from exc
+    verify(after, True)
+    return after
+
+
+def push_dk_to_board(ip, lan_code, config):
+    before = _board_request(ip, "/api/status", lan_code, timeout=10.0)
+    check_write_support(before)
+    mac = config["carMac"]
+    addr = resolve_address_type(config["carAddrType"], before.get("dk"), mac)
+    config = dict(config, carAddrType=addr, verify=True)
+    args = f"{config['keySlot']}|{config['protocol']}|{config['expireTime'] or 0}"
+    expected = {k: config[k] for k in ("carMac", "carAddrType", "keySlot", "protocol", "expireTime")}
+    expected.update(ready=True, active=True, configured=True, dkLen=len(config["dk"]) // 2)
+    verified_key_write(ip, lan_code, "dk", json.dumps(config).encode("ascii"), "application/json",
+                       f"qcby-key-v1|dk|{mac}|{addr}|{args}|{config['dk']}", expected)
+    return {"ok": True, "keyFamily": "dk", "active": True, "configured": True, "ready": True,
+            "carAddrType": addr, "keySlot": config["keySlot"], "seedSkipped": True,
+            "message": "新钥匙无需上传 bydseed.bin"}
 
 
 def push_legacy_key_to_board(
@@ -1168,8 +1277,9 @@ def push_legacy_key_to_board(
     password_28: str,
     ble_only: bool,
     seed_path: Path | None = None,
+    car_addr_type: int = -1,
 ) -> dict[str, Any]:
-    mac = normalize_mac(car_mac)
+    mac = normalize_dk_mac(car_mac)
     if not mac:
         raise ValueError("车机 MAC 格式无效，请输入 12 位十六进制字符。")
     phone = (owner_phone or "").strip()
@@ -1180,7 +1290,10 @@ def push_legacy_key_to_board(
         raise ValueError("请输入 28 位十六进制蓝牙密码。")
 
     status = _board_request(ip, "/api/status", lan_code, method="GET", timeout=10.0)
+    check_write_support(status)
     legacy_before = status.get("legacy") or {}
+    addr = resolve_address_type(car_addr_type, legacy_before, mac)
+    preconnect = not (legacy_before.get("carMac") == mac and legacy_before.get("preconnect") is False)
     seed_uploaded = False
     if not legacy_before.get("hasSeed"):
         if seed_path is None or not seed_path.is_file():
@@ -1201,31 +1314,27 @@ def push_legacy_key_to_board(
 
     mode = "ble_only" if ble_only else "ble_first"
     payload = (
-        f"mode={mode}\n"
+        f"verify=1\nmode={mode}\n"
         f"car_mac={mac}\n"
-        f"car_addr_type=0\n"
+        f"car_addr_type={addr}\n"
         f"uid11={phone}\n"
         f"pwd14={pwd}\n"
-        f"preconnect=1\n"
+        f"preconnect={int(preconnect)}\n"
     ).encode("ascii")
-    _board_request(
-        ip,
-        "/api/legacy/config",
-        lan_code,
-        method="POST",
-        body=payload,
-        content_type="text/plain; charset=utf-8",
-        timeout=15.0,
+    expected = dict(ready=True, active=True, hasSeed=True, hasUid=True, hasPwd=True, pwdLen=14,
+                    carMac=mac, carAddrType=addr, preconnect=preconnect, mode=mode)
+    verified = verified_key_write(
+        ip, lan_code, "legacy", payload, "text/plain; charset=utf-8",
+        f"qcby-key-v1|legacy|{mac}|{addr}|{mode}|{int(preconnect)}|{phone}|{pwd.lower()}", expected,
     )
-    verified = _board_request(ip, "/api/status", lan_code, method="GET", timeout=10.0)
-    legacy_after = verified.get("legacy") or {}
-    if not legacy_after.get("ready") or normalize_mac(str(legacy_after.get("carMac") or "")) != mac:
-        raise RuntimeError("已写入开发板，但回读校验未就绪，请检查开发板状态。")
+    legacy_after = verified["legacy"]
     seed_mode = str(legacy_after.get("seedMode") or ("builtin" if legacy_after.get("seedSize") == 0 else "table"))
     return {
         "ok": True,
         "ready": True,
-        "mode": str(legacy_after.get("mode") or mode),
+        "mode": mode,
+        "active": True,
+        "carAddrType": addr,
         "hasSeed": bool(legacy_after.get("hasSeed")),
         "seedMode": seed_mode,
         "seedUploaded": seed_uploaded,

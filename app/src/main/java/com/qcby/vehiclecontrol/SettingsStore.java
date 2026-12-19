@@ -38,8 +38,8 @@ public final class SettingsStore {
         @Override public String toString() { return "LegacyLan"; }
     }
 
-    public record LegacyKeyCache(String mac, String phone, String password, boolean bleOnly) {
-        private static final LegacyKeyCache EMPTY = new LegacyKeyCache("", "", "", false);
+    public record LegacyKeyCache(String mac, String phone, String password, boolean bleOnly, int addrType) {
+        private static final LegacyKeyCache EMPTY = new LegacyKeyCache("", "", "", false, -1);
 
         public boolean isPresent() {
             return !mac.isEmpty() || !phone.isEmpty() || !password.isEmpty();
@@ -117,7 +117,7 @@ public final class SettingsStore {
             try {
                 JSONObject key = new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
                 return new LegacyKeyCache(key.getString("mac"), key.getString("phone"),
-                        key.getString("password"), key.getBoolean("bleOnly"));
+                        key.getString("password"), key.getBoolean("bleOnly"), key.optInt("addrType", -1));
             } finally {
                 Arrays.fill(plaintext, (byte) 0);
             }
@@ -127,14 +127,14 @@ public final class SettingsStore {
     }
 
     public static synchronized boolean saveLegacyKey(Context context, String mac, String phone, String password,
-                                                     boolean bleOnly) {
+                                                     boolean bleOnly, int addrType) {
         try {
             SharedPreferences prefs = preferences(context);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, secretKey(LEGACY_KEY_ALIAS, true));
             byte[] plaintext = new JSONObject().put("mac", Objects.requireNonNull(mac))
                     .put("phone", Objects.requireNonNull(phone)).put("password", Objects.requireNonNull(password))
-                    .put("bleOnly", bleOnly).toString().getBytes(StandardCharsets.UTF_8);
+                    .put("bleOnly", bleOnly).put("addrType", addrType).toString().getBytes(StandardCharsets.UTF_8);
             try {
                 String ciphertext = Base64.encodeToString(cipher.doFinal(plaintext), Base64.NO_WRAP);
                 String iv = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP);
@@ -161,7 +161,8 @@ public final class SettingsStore {
                 JSONObject obj = new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
                 return new DkKeyCache(
                         obj.optString("mac", ""),
-                        obj.optInt("addrType", 0),
+                        obj.has("addressChoice") ? obj.optInt("addrType", -1) :
+                                (obj.optInt("addrType", 0) == 1 ? 1 : -1),
                         obj.optInt("keySlot", -1),
                         obj.optString("dkHex", ""),
                         obj.optInt("protocol", 1),
@@ -182,7 +183,7 @@ public final class SettingsStore {
             cipher.init(Cipher.ENCRYPT_MODE, secretKey(DK_KEY_ALIAS, true));
             byte[] plaintext = new JSONObject()
                     .put("mac", Objects.requireNonNull(mac))
-                    .put("addrType", addrType)
+                    .put("addrType", addrType).put("addressChoice", true)
                     .put("keySlot", keySlot)
                     .put("dkHex", Objects.requireNonNull(dkHex))
                     .put("protocol", protocol)

@@ -38,6 +38,9 @@ void byd_ble_dk_init(void)
 {
     config_mutex = xSemaphoreCreateMutex();
     configASSERT(config_mutex);
+    mode = BYD_KEY_AUTO;
+    mbedtls_platform_zeroize(&config, sizeof(config));
+    if (!key_store_ready()) return;
     nvs_handle_t nvs;
     if (nvs_open(namespace, NVS_READONLY, &nvs) != ESP_OK) return;
     size_t len = sizeof(config);
@@ -59,9 +62,10 @@ static bool legacy_configured(const byd_legacy_config_status_t *legacy)
 byd_key_family_t byd_key_active(const byd_legacy_config_status_t *legacy)
 {
     xSemaphoreTake(config_mutex, portMAX_DELAY);
-    bool dk = config.configured;
+    bool dk = config.configured && key_store_ready();
     byd_key_family_t selected = mode;
     xSemaphoreGive(config_mutex);
+    if (!key_store_ready()) return BYD_KEY_AUTO;
     if (dk && selected == BYD_KEY_DK) return BYD_KEY_DK;
     if (legacy_configured(legacy)) return BYD_KEY_LEGACY;
     if (dk && selected == BYD_KEY_AUTO) return BYD_KEY_DK;
@@ -92,34 +96,25 @@ byd_legacy_mode_t byd_key_control_mode(byd_key_family_t family, byd_legacy_mode_
 #endif
 }
 
-static esp_err_t write_mode(byd_key_family_t selected)
-{
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(namespace, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) return err;
-    err = nvs_set_u8(nvs, mode_record, selected);
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
-    return err;
-}
-
-static esp_err_t save_mode(byd_key_family_t selected)
-{
-    if (mode == selected) return ESP_OK;
-    esp_err_t err = write_mode(selected);
-    if (err == ESP_OK) {
-        mode = selected;
-    } else if (write_mode(mode) != ESP_OK) {
-        event_log_add("ctrl", 'E', "无法恢复原钥匙类型");
-    }
-    return err;
-}
-
 esp_err_t byd_key_select(byd_key_family_t family)
 {
     xSemaphoreTake(config_mutex, portMAX_DELAY);
     bool changed = config.configured && mode != family;
-    esp_err_t err = family == BYD_KEY_DK && !config.configured ? ESP_ERR_NOT_FOUND : save_mode(family);
+    esp_err_t err = family == BYD_KEY_DK && !config.configured ? ESP_ERR_NOT_FOUND :
+                    key_store_commit(KEY_SELECT_ONLY, NULL, 0, family, -1);
+    if (err == ESP_OK) mode = family;
+    xSemaphoreGive(config_mutex);
+    if (err == ESP_OK && changed) byd_legacy_disconnect();
+    return err;
+}
+
+esp_err_t byd_key_commit_legacy(const void *data, size_t len, int preconnect, bool activate)
+{
+    xSemaphoreTake(config_mutex, portMAX_DELAY);
+    bool changed = activate && mode != BYD_KEY_LEGACY;
+    esp_err_t err = key_store_commit(KEY_LEGACY_RECORD, data, len,
+                                     activate ? BYD_KEY_LEGACY : -1, preconnect);
+    if (err == ESP_OK && activate) mode = BYD_KEY_LEGACY;
     xSemaphoreGive(config_mutex);
     if (err == ESP_OK && changed) byd_legacy_disconnect();
     return err;
@@ -128,7 +123,7 @@ esp_err_t byd_key_select(byd_key_family_t family)
 bool byd_ble_dk_open_key(byd_dk_key_t *out)
 {
     xSemaphoreTake(config_mutex, portMAX_DELAY);
-    *out = config;
+    *out = key_store_ready() ? config : (byd_dk_key_t){0};
     xSemaphoreGive(config_mutex);
     return out->configured;
 }
@@ -164,6 +159,10 @@ static bool json_uint(const cJSON *item, double limit, uint64_t *value)
 
 static bool parse_config(const cJSON *body, byd_dk_key_t *next, bool *activate)
 {
+    const cJSON *item;
+    cJSON_ArrayForEach(item, body) {
+        if (!item->string || cJSON_GetObjectItemCaseSensitive(body, item->string) != item) return false;
+    }
     const cJSON *mac = cJSON_GetObjectItemCaseSensitive(body, "carMac");
     const cJSON *dk = cJSON_GetObjectItemCaseSensitive(body, "dk");
     const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(body, "activate");
@@ -198,67 +197,66 @@ static bool parse_config(const cJSON *body, byd_dk_key_t *next, bool *activate)
     return true;
 }
 
-static esp_err_t save_config(const byd_dk_key_t *next)
+static esp_err_t save_dk_settings(const byd_dk_key_t *next, byd_key_family_t selected)
 {
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(namespace, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) return err;
-    err = next ? nvs_set_blob(nvs, dk_record, next, sizeof(*next)) : nvs_erase_key(nvs, dk_record);
-    if (!next && err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
+    esp_err_t err = key_store_commit(KEY_DK_RECORD, next, next ? sizeof(*next) : 0, selected, -1);
+    if (err == ESP_OK) {
+        if (next ? memcmp(&config, next, sizeof(config)) != 0 : config.configured) ++dk_config_revision;
+        if (next) config = *next;
+        else mbedtls_platform_zeroize(&config, sizeof(config));
+        mode = selected;
+        atomic_store(&state, "idle");
+    }
     return err;
 }
 
+// This entry point applies a tested address and activates that family atomically.
 esp_err_t byd_ble_dk_set_car_addr_type(uint8_t addr_type)
 {
     if (addr_type > 1) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(config_mutex, portMAX_DELAY);
-    esp_err_t err = config.configured ? ESP_OK : ESP_ERR_NOT_FOUND;
-    if (err == ESP_OK && config.car_addr_type != addr_type) {
-        byd_dk_key_t next = config;
-        next.car_addr_type = addr_type;
-        err = save_config(&next);
-        if (err == ESP_OK) {
-            config.car_addr_type = addr_type;
-            ++dk_config_revision;
-        } else if (save_config(&config) != ESP_OK) {
-            event_log_add("ctrl", 'E', "无法恢复原车机地址类型");
-        }
-        mbedtls_platform_zeroize(&next, sizeof(next));
-    }
+    byd_dk_key_t next = config;
+    next.car_addr_type = addr_type;
+    esp_err_t err = config.configured ? save_dk_settings(&next, BYD_KEY_DK) : ESP_ERR_NOT_FOUND;
+    mbedtls_platform_zeroize(&next, sizeof(next));
     xSemaphoreGive(config_mutex);
     if (err == ESP_OK) byd_legacy_disconnect();
     return err;
 }
 
-esp_err_t byd_ble_dk_save(const cJSON *body)
+static bool check_dk_write(const cJSON *body, const byd_dk_key_t *next, const key_write_check_t *check)
+{
+    const cJSON *required = cJSON_GetObjectItemCaseSensitive(body, "verify");
+    if (!check || !check->id[0]) return required == NULL;
+    if (!cJSON_IsTrue(required)) return false;
+    const char *secret = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "dk"));
+    if (!secret || !*secret || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "activate")) ||
+            !cJSON_GetObjectItemCaseSensitive(body, "protocol") ||
+            !cJSON_GetObjectItemCaseSensitive(body, "expireTime")) return false;
+    char args[36];
+    snprintf(args, sizeof(args), "%u|%u|%llu", next->key_slot, next->protocol_ver,
+             (unsigned long long)next->expire_time_ms);
+    return key_write_matches(check, "dk", next->car_mac, next->car_addr_type, args,
+                             next->dk_bytes, next->dk_len);
+}
+
+esp_err_t byd_ble_dk_save(const cJSON *body, const key_write_check_t *check)
 {
     xSemaphoreTake(config_mutex, portMAX_DELAY);
     byd_dk_key_t next = config;
     bool activate;
     bool invalidate = false;
     esp_err_t err = ESP_ERR_INVALID_ARG;
-    if (parse_config(body, &next, &activate)) {
-        byd_key_family_t previous = mode;
+    if (parse_config(body, &next, &activate) && check_dk_write(body, &next, check)) {
         byd_key_family_t selected = activate ? BYD_KEY_DK :
                                     (!config.configured && mode == BYD_KEY_AUTO ? BYD_KEY_LEGACY : mode);
-        bool addr_changed = config.configured && config.car_addr_type != next.car_addr_type;
-        err = save_mode(selected);
-        if (err == ESP_OK) {
-            err = save_config(&next);
-            if (err == ESP_OK) {
-                invalidate = addr_changed || selected == BYD_KEY_DK || (config.configured && selected == BYD_KEY_AUTO);
-                if (memcmp(&config, &next, sizeof(next))) ++dk_config_revision;
-                config = next;
-            } else {
-                (void)save_mode(previous);
-            }
-        }
+        invalidate = selected == BYD_KEY_DK || (config.configured && selected == BYD_KEY_AUTO) ||
+                     (config.configured && config.car_addr_type != next.car_addr_type);
+        err = save_dk_settings(&next, selected);
     }
     mbedtls_platform_zeroize(&next, sizeof(next));
     xSemaphoreGive(config_mutex);
-    if (invalidate) byd_legacy_disconnect();
+    if (err == ESP_OK && invalidate) byd_legacy_disconnect();
     return err;
 }
 
@@ -266,15 +264,9 @@ esp_err_t byd_ble_dk_clear(void)
 {
     xSemaphoreTake(config_mutex, portMAX_DELAY);
     bool invalidate = config.configured && mode != BYD_KEY_LEGACY;
-    esp_err_t err = save_config(NULL);
-    bool erased = err == ESP_OK;
-    if (erased) {
-        if (config.configured) ++dk_config_revision;
-        mbedtls_platform_zeroize(&config, sizeof(config));
-        if (mode == BYD_KEY_DK) err = save_mode(BYD_KEY_AUTO);
-    }
+    esp_err_t err = save_dk_settings(NULL, mode == BYD_KEY_DK ? BYD_KEY_AUTO : mode);
     xSemaphoreGive(config_mutex);
-    if (invalidate && erased) byd_legacy_disconnect();
+    if (err == ESP_OK && invalidate) byd_legacy_disconnect();
     return err;
 }
 
@@ -291,7 +283,7 @@ cJSON *byd_ble_dk_status(byd_key_family_t family)
     char mac[18] = "";
     if (config.configured) format_mac(config.car_mac, mac);
     cJSON_AddBoolToObject(out, "configured", config.configured);
-    cJSON_AddBoolToObject(out, "ready", config.configured);
+    cJSON_AddBoolToObject(out, "ready", config.configured && key_store_ready());
     cJSON_AddNumberToObject(out, "configRevision", dk_config_revision);
     cJSON_AddBoolToObject(out, "active", family == BYD_KEY_DK);
     cJSON_AddStringToObject(out, "carMac", mac);

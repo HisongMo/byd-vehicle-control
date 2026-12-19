@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import io
 import json
 import tempfile
@@ -53,6 +54,24 @@ class WatchMaterialTests(unittest.TestCase):
                 self.assertEqual(material["keyFamily"], "dk")
                 self.assertEqual((material["dk"], material["keySlot"], material["carMac"]), (DK, 255, MAC))
                 self.assertEqual(material["expireTime"], EXPIRY)
+
+    def test_issuing_record_priority_and_conflict(self):
+        first = {"carMac": "02:00:00:00:00:01", "keySlot": 7, "authBluetoothProtocol": 1}
+        issued = {"carMac": MAC, "keySlot": 9, "dk": DK, "authBluetoothProtocol": 0}
+        for previous in (first, dict(first, carMac=MAC)):
+            material = extract_watch_material(previous, issued)
+            self.assertEqual((material["carMac"], material["keySlot"], material["protocol"]), (MAC, 9, 0))
+        partial = extract_watch_material(first, {"dk": DK})
+        self.assertIsNone(partial["keySlot"])
+        self.assertEqual(partial["carMac"], "")
+        siblings = extract_watch_material(None, {"vehicles": [first, {"dk": DK, "carMac": MAC}]})
+        self.assertIsNone(siblings["keySlot"])
+        child = extract_watch_material(None, {"carMac": MAC, "keySlot": 9, "info": {"dk": DK}})
+        self.assertEqual((child["carMac"], child["keySlot"]), (MAC, 9))
+        for other in (dict(issued, dk="ff"), dict(issued, keySlot=10)):
+            ambiguous = extract_watch_material(other, issued)
+            self.assertEqual(ambiguous["keyFamily"], "conflict")
+            self.assertNotIn(DK, json.dumps(ambiguous))
 
     def test_missing_slot_and_display_only_expiry(self):
         expiry = "2027-01-15T12:00:00+08:00"
@@ -125,18 +144,52 @@ class DkHttpTests(unittest.TestCase):
         return {"ip": "192.168.50.11", "lanCode": LAN_CODE, "keyFamily": "dk",
                 "carMac": MAC.lower(), "dk": DK.upper(), "keySlot": "0", **overrides}
 
+    def responses(self, family="dk", previous=None, modify=None, update=None, lost=False, seed=True):
+        common = dict(keyWriteVersion=1, keyStorageReady=True, keyWriteId="", keyFamily=family)
+        default = dict(carMac="", carAddrType=0, hasSeed=seed)
+        before = dict(common, **{family: previous or default})
+        target = {}
+        def handle(request, timeout):
+            if request.selector == "/api/status":
+                return self.json_response(target or before)
+            if request.selector == "/api/legacy/seed":
+                return self.json_response({"ok": True})
+            write_id, tag = request.get_header("X-qcby-write").split(".")
+            self.assertRegex(write_id, r"^[0-9a-f]{32}$")
+            common["keyWriteId"] = write_id
+            if family == "dk":
+                body = json.loads(request.data)
+                args = f"{body['keySlot']}|{body['protocol']}|{body['expireTime'] or 0}"
+                canonical = f"qcby-key-v1|dk|{MAC}|{body['carAddrType']}|{args}|{DK}"
+                record = dict(ready=True, active=True, configured=True, carMac=MAC, carAddrType=body["carAddrType"],
+                              keySlot=body["keySlot"], protocol=body["protocol"], dkLen=16, expireTime=body["expireTime"])
+            else:
+                body = dict(line.split("=", 1) for line in request.data.decode().splitlines())
+                args = f"{body['mode']}|{body['preconnect']}|{PHONE}|{LEGACY_PWD.lower()}"
+                canonical = f"qcby-key-v1|legacy|{MAC}|{body['car_addr_type']}|{args}"
+                record = dict(ready=True, active=True, hasSeed=True, hasUid=True, hasPwd=True, pwdLen=14,
+                              seedMode="builtin", seedSize=0, mode=body["mode"], carMac=MAC,
+                              carAddrType=int(body["car_addr_type"]), preconnect=body["preconnect"]=="1")
+            self.assertEqual(tag, hmac.new(write_id.encode(), canonical.encode(), hashlib.sha256).hexdigest())
+            target.update(common, activeKey=family, **{family: dict(record, **(update or {}))})
+            if lost:
+                raise ConnectionResetError()
+            result = dict(common, ok=True, **record)
+            result.update(modify or {})
+            return self.json_response(result)
+        self.board.side_effect = handle
+
     def test_dk_config_posts_json_with_lan_auth_and_skips_seed(self):
-        self.board.return_value = self.json_response({
-            "configured": True, "ready": True, "active": True, "keyFamily": "dk", "carMac": MAC,
-        })
+        self.responses()
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             status, result = self.request("/api/board/push-key", self.dk_body(carAddrType="1", expireTime=str(EXPIRY)))
         self.assertEqual(status, 200)
         self.assertTrue(result["ready"] and result["seedSkipped"])
         self.assertIn("新钥匙无需上传 bydseed.bin", result["message"])
-        self.board.assert_called_once()
-        request = self.board.call_args.args[0]
+        self.assertEqual([c.args[0].selector for c in self.board.call_args_list],
+                         ["/api/status", "/api/dk/config", "/api/status"])
+        request = self.board.call_args_list[1].args[0]
         self.assertEqual((request.method, request.selector), ("POST", "/api/dk/config"))
         self.assertEqual(request.get_header("X-qcby-local"), "1")
         self.assertEqual(request.get_header("Content-type"), "application/json")
@@ -144,12 +197,12 @@ class DkHttpTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), f"Basic {encoded_auth}")
         self.assertEqual(json.loads(request.data), {
             "carMac": MAC, "carAddrType": 1, "keySlot": 0, "dk": DK,
-            "protocol": 1, "expireTime": EXPIRY, "activate": True,
+            "protocol": 1, "expireTime": EXPIRY, "activate": True, "verify": True,
         })
         self.assertNotIn(DK, json.dumps(result) + stdout.getvalue() + stderr.getvalue())
 
     def test_dk_hotspot_clears_unavailable_expiry_and_checks_readiness(self):
-        self.board.return_value = self.json_response({"configured": True, "ready": False})
+        self.responses(modify={"ready": False})
         status, result = self.request("/api/board/push-key", self.dk_body(ip="192.168.4.1", lanCode="",
                                                                          expireTime="2027-01-15"))
         self.assertEqual(status, 502)
@@ -158,6 +211,33 @@ class DkHttpTests(unittest.TestCase):
         self.assertIsNone(request.get_header("Authorization"))
         self.assertIsNone(json.loads(request.data)["expireTime"])
         self.assertEqual(json.loads(request.data)["carAddrType"], 0)
+
+    def test_mismatches_fail_closed(self):
+        for key, value in [("keySlot", 1), ("active", False), ("configured", False), ("dkLen", 12),
+                           ("protocol", 0), ("expireTime", 1), ("carMac", None), ("carAddrType", True)]:
+            for stage in ("modify", "update"):
+                with self.subTest(key=key, stage=stage):
+                    self.responses(**{stage: {key: value}})
+                    status, result = self.request("/api/board/push-key", self.dk_body())
+                    self.assertEqual(status, 502)
+                    self.assertNotIn(DK, result["error"])
+        for change in (dict(keyWriteId="stale"), dict(keyFamily="legacy")):
+            self.responses(modify=change)
+            self.assertEqual(self.request("/api/board/push-key", self.dk_body())[0], 502)
+
+    def test_unknown_firmware_does_not_receive_credentials(self):
+        self.board.return_value = self.json_response({"dk": {"ready": True}})
+        status, result = self.request("/api/board/push-key", self.dk_body())
+        self.assertEqual(status, 502)
+        self.assertIn("升级", result["error"])
+        self.board.assert_called_once()
+        self.assertEqual(self.board.call_args.args[0].method, "GET")
+
+    def test_recover_lost_receipt_and_preserve_random_address(self):
+        self.responses(previous={"carMac": MAC, "carAddrType": 1}, lost=True)
+        status, result = self.request("/api/board/push-key", self.dk_body())
+        self.assertEqual((status, result["carAddrType"]), (200, 1))
+        self.assertEqual([x.args[0].method for x in self.board.call_args_list], ["GET", "POST", "GET"])
 
     def test_invalid_dk_inputs_do_not_reach_board(self):
         for invalid in ({"dk": "abc"}, {"dk": "zz"}, {"dk": "ff" * 33}, {"carMac": "FFFF.FFFF.FFFF"},
@@ -189,12 +269,7 @@ class DkHttpTests(unittest.TestCase):
                 "sha256": hashlib.sha256(seed_bytes).hexdigest(),
             }
             try:
-                self.board.side_effect = [
-                    self.json_response({"legacy": {"hasSeed": False}}),
-                    self.json_response({"ok": True}),
-                    self.json_response({"ok": True}),
-                    self.json_response({"legacy": {"hasSeed": True, "ready": True, "carMac": MAC, "mode": "ble_first"}}),
-                ]
+                self.responses("legacy", seed=False)
                 status, result = self.request("/api/board/push-key", {
                     "ip": "192.168.4.1", "carMac": MAC, "ownerPhone": PHONE, "password28Hex": LEGACY_PWD,
                 })
@@ -213,14 +288,7 @@ class DkHttpTests(unittest.TestCase):
 
     def test_legacy_seedless_board_skips_seed_upload_even_without_seed_bundle(self):
         self.bundles.seed = None
-        self.board.side_effect = [
-            self.json_response({"legacy": {"hasSeed": True, "seedSize": 0, "seedMode": "builtin"}}),
-            self.json_response({"ok": True}),
-            self.json_response({"legacy": {
-                "hasSeed": True, "seedSize": 0, "seedMode": "builtin",
-                "ready": True, "carMac": MAC, "mode": "ble_only",
-            }}),
-        ]
+        self.responses("legacy")
         status, result = self.request("/api/board/push-key", {
             "ip": "192.168.4.1", "carMac": MAC, "ownerPhone": PHONE,
             "password28Hex": LEGACY_PWD, "bleOnly": True,

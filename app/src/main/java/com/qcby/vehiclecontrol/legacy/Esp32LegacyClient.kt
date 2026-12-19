@@ -13,6 +13,9 @@ import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.Base64
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 internal class Esp32LegacyClient(
     private val target: Target,
@@ -63,7 +66,10 @@ internal class Esp32LegacyClient(
         val partition: String,
         val seedMode: String = "",
         val keyFamily: String = "",
-        val dkReady: Boolean = false
+        val dkReady: Boolean = false,
+        val keyWriteVersion: Int = 0,
+        val storageReady: Boolean = true,
+        val carAddrType: Int = 0
     ) {
         val seedBuiltin: Boolean
             get() = seedMode == "builtin" || (hasSeed && seedSize == 0)
@@ -79,7 +85,8 @@ internal class Esp32LegacyClient(
     ) {
         init {
             require(LegacyKeyConfig.normalizeMac(carMac) == carMac) { "车机 MAC 格式无效。" }
-            require(carAddrType == 0 || carAddrType == 1) { "车机地址类型必须为公开(0)或随机(1)。" }
+            require(carAddrType in -1..1) { "车机地址类型无效。" }
+            require(expireTime == null || expireTime in 1L..9007199254740991L) { "有效期无效。" }
             require(keySlot in 0..255) { "密钥槽位（Key Slot）必须在 0–255 之间。" }
             require(dkHex.length in 2..64 && dkHex.length % 2 == 0 && dkHex.matches(Regex("[0-9a-f]+"))) {
                 "DK 密钥必须为 2–64 位偶数长度十六进制字符串。"
@@ -136,93 +143,143 @@ internal class Esp32LegacyClient(
 
     data class SeedResult(val status: Status, val uploaded: Boolean)
 
-    class BoardError(message: String, val httpStatus: Int? = null) : IOException(message)
+    class BoardError(message: String, val httpStatus: Int? = null, val connectionLost: Boolean = false) :
+        IOException(message)
 
-    fun status(): Status = request("/api/status") { input ->
-        try {
-            val root = JSONObject(readStatus(input))
-            val legacy = root.getJSONObject("legacy")
-            val dkObj = root.optJSONObject("dk")
-            Status(
-                legacy.get("ready") as? Boolean ?: throw JSONException("Invalid readiness"),
-                legacy.get("hasSeed") as? Boolean ?: throw JSONException("Invalid seed status"),
-                legacy.getInt("seedSize"),
-                legacy.getString("mode"),
-                legacy.getString("carMac"),
-                root.getJSONObject("firmware").getString("partition"),
-                legacy.optString("seedMode", ""),
-                root.optString("keyFamily", ""),
-                dkObj?.optBoolean("ready", false) ?: false
-            )
-        } catch (_: JSONException) {
-            throw BoardError("开发板状态响应格式异常，请确认固件版本。")
+    private fun parseJson(input: InputStream): JSONObject = try {
+        JSONObject(readStatus(input))
+    } catch (_: JSONException) {
+        throw BoardError("开发板响应格式异常，无法确认结果。")
+    }
+
+    private fun readBoard(): JSONObject = request("/api/status", read = ::parseJson)
+
+    fun status(): Status = parseStatus(readBoard())
+
+    private fun parseStatus(root: JSONObject): Status = try {
+        val legacy = root.getJSONObject("legacy")
+        val dkObj = root.optJSONObject("dk")
+        Status(
+            legacy.get("ready") as? Boolean ?: throw JSONException("Invalid readiness"),
+            legacy.get("hasSeed") as? Boolean ?: throw JSONException("Invalid seed status"),
+            legacy.getInt("seedSize"), legacy.getString("mode"), legacy.getString("carMac"),
+            root.getJSONObject("firmware").getString("partition"), legacy.optString("seedMode", ""),
+            root.optString("keyFamily", ""), dkObj?.optBoolean("ready", false) ?: false,
+            root.optInt("keyWriteVersion", 0), root.optBoolean("keyStorageReady", true),
+            legacy.optInt("carAddrType", 0)
+        )
+    } catch (_: JSONException) {
+        throw BoardError("开发板状态响应格式异常，请确认固件版本。")
+    }
+
+    private fun checkSupport(root: JSONObject) {
+        if (root.opt("keyStorageReady") == false)
+            throw BoardError("开发板钥匙存储待恢复，请重启开发板并检查状态。")
+        if (root.opt("keyWriteVersion") != 1 || root.opt("keyStorageReady") != true)
+            throw BoardError("当前固件不支持写入校验，请先升级开发板至 v2.3.0 或更新版本。")
+    }
+
+    private fun resolveAddress(requested: Int, current: JSONObject?, mac: String): Int {
+        if (requested in 0..1) return requested
+        val previous = current?.opt("carMac") as? String ?: throw BoardError("无法读取原车机地址，请核对开发板。")
+        if (!mac.equals(previous, ignoreCase = true)) return 0
+        return (current.opt("carAddrType") as? Int)?.takeIf { it in 0..1 }
+            ?: throw BoardError("未取得原地址类型，请手动选择 Public 或 Random。")
+    }
+
+    private fun ByteArray.hex(): String = buildString(size * 2) {
+        val digits = "0123456789abcdef"
+        for (v in this@hex) {
+            append(digits[(v.toInt() and 255) ushr 4])
+            append(digits[v.toInt() and 15])
         }
+    }
+
+    private fun verifiedWrite(
+        family: String, contentType: String, body: ByteArray, canonical: String, expected: Map<String, Any?>
+    ): JSONObject {
+        val writeId = ByteArray(16).also { random.nextBytes(it) }.hex()
+        fun verify(reply: JSONObject, full: Boolean) {
+            checkSupport(reply)
+            val record = if (full) reply.optJSONObject(family) else reply
+            if (reply.opt("keyWriteId") != writeId || reply.opt("keyFamily") != family ||
+                (full && reply.opt("activeKey") != family) ||
+                (!full && family == "legacy" && reply.opt("ok") != true) || record == null
+            ) throw BoardError("未确认本次写入或钥匙未启用，请核对开发板当前配置。")
+            for ((field, value) in expected) {
+                val actual = record.opt(field)
+                val matches = when (value) {
+                    null -> actual === JSONObject.NULL
+                    is Long -> (actual is Long && actual == value) || (actual is Int && actual.toLong() == value)
+                    else -> actual == value
+                }
+                if (!matches) throw BoardError("开发板回读不一致（$field），未确认写入，请核对当前配置。")
+            }
+        }
+
+        val message = canonical.toByteArray(Charsets.US_ASCII)
+        try {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(writeId.toByteArray(Charsets.US_ASCII), "HmacSHA256"))
+            val header = "$writeId.${mac.doFinal(message).hex()}"
+            val reply = try {
+                request("/api/$family/config", contentType, body.size, 15_000,
+                    proof = header, body = { it.write(body) }, read = ::parseJson)
+            } catch (e: BoardError) {
+                if (!e.connectionLost) throw e
+                null // Never repeat a POST if the acknowledgement was lost.
+            }
+            if (reply != null) verify(reply, false)
+        } finally {
+            message.fill(0)
+            body.fill(0)
+        }
+        val after = try {
+            readBoard()
+        } catch (e: BoardError) {
+            throw BoardError("已提交写入，回读失败，结果待确认。未自动重发。", e.httpStatus)
+        }
+        verify(after, true)
+        return after
     }
 
     fun write(config: LegacyKeyConfig): WriteResult {
-        val before = status()
-        if (!before.hasSeed) return WriteResult.SeedRequired(before)
-        return WriteResult.Verified(writeConfig(config))
+        val before = readBoard()
+        val status = parseStatus(before)
+        if (!status.hasSeed) return WriteResult.SeedRequired(status)
+        return WriteResult.Verified(writeConfig(config, before))
     }
 
-    /** Writes and verifies the configuration after the caller has confirmed the seed is present. */
-    fun writeConfig(config: LegacyKeyConfig): Status {
-        val body = config.requestBody()
-        try {
-            check(body.size <= 159 && body.none { it == 0.toByte() })
-            request("/api/legacy/config", "text/plain; charset=utf-8", body.size, body = { it.write(body) }) { }
-        } finally {
-            body.fill(0)
-        }
-        val verified = verifyStatus("开发板已接受写入，复查失败")
-        if (!verified.hasSeed || !verified.ready || verified.mode != config.mode.wireValue ||
-            LegacyKeyConfig.normalizeMac(verified.carMac) != config.mac
-        ) {
-            throw BoardError("开发板已接受写入，复查时老钥匙未就绪或配置不匹配。")
-        }
-        return verified
+    fun writeConfig(config: LegacyKeyConfig, before: JSONObject = readBoard()): Status {
+        checkSupport(before)
+        val current = before.optJSONObject("legacy")
+        if (current?.opt("hasSeed") != true) throw BoardError("老钥匙算法尚未就绪，请先检查固件。")
+        val addr = resolveAddress(config.addrType, current, config.mac)
+        val preconnect = current.opt("carMac") != config.mac || current.opt("preconnect") != false
+        val expected = mapOf("ready" to true, "active" to true, "hasSeed" to true, "hasUid" to true,
+            "hasPwd" to true, "pwdLen" to 14, "carMac" to config.mac, "carAddrType" to addr,
+            "mode" to config.mode.wireValue, "preconnect" to preconnect)
+        return parseStatus(verifiedWrite("legacy", "text/plain; charset=utf-8", config.requestBody(addr, preconnect),
+            config.verificationText(addr, preconnect), expected))
     }
 
     fun writeDkConfig(config: DkConfig): DkStatus {
+        val before = readBoard()
+        checkSupport(before)
+        val addr = resolveAddress(config.carAddrType, before.optJSONObject("dk"), config.carMac)
         val payload = JSONObject()
-            .put("carMac", config.carMac)
-            .put("carAddrType", config.carAddrType)
-            .put("keySlot", config.keySlot)
-            .put("dk", config.dkHex)
-            .put("protocol", config.protocol)
-            .put("expireTime", config.expireTime ?: JSONObject.NULL)
-            .put("activate", true)
-        val body = payload.toString().toByteArray(Charsets.UTF_8)
-        val responseText = try {
-            request("/api/dk/config", "application/json; charset=utf-8", body.size, 10_000, body = { it.write(body) }) {
-                readStatus(it)
-            }
-        } finally {
-            body.fill(0)
-        }
-        val parsed = try {
-            val obj = JSONObject(responseText)
-            DkStatus(
-                configured = obj.optBoolean("configured", false),
-                ready = obj.optBoolean("ready", false),
-                active = obj.optBoolean("active", false),
-                carMac = obj.optString("carMac", ""),
-                carAddrType = obj.optInt("carAddrType", config.carAddrType),
-                keySlot = obj.optInt("keySlot", config.keySlot),
-                dkLen = obj.optInt("dkLen", config.dkHex.length / 2),
-                protocol = obj.optInt("protocol", config.protocol),
-                expireTime = if (obj.isNull("expireTime")) null else obj.optLong("expireTime", 0L).takeIf { it > 0L },
-                keyFamily = obj.optString("keyFamily", "dk")
-            )
-        } catch (_: JSONException) {
-            throw BoardError("开发板新钥匙响应格式异常，请确认固件已升级至 v2.1+。")
-        }
-        if (!parsed.configured || !parsed.ready ||
-            (parsed.carMac.isNotEmpty() && LegacyKeyConfig.normalizeMac(parsed.carMac) != config.carMac)
-        ) {
-            throw BoardError("开发板已接受新钥匙写入，但复查未就绪或 MAC 不匹配。")
-        }
-        return parsed
+            .put("carMac", config.carMac).put("carAddrType", addr).put("keySlot", config.keySlot)
+            .put("dk", config.dkHex).put("protocol", config.protocol)
+            .put("expireTime", config.expireTime ?: JSONObject.NULL).put("activate", true).put("verify", true)
+        val canonical = "qcby-key-v1|dk|${config.carMac}|$addr|${config.keySlot}|${config.protocol}|" +
+            "${config.expireTime ?: 0L}|${config.dkHex}"
+        val expected = mapOf("configured" to true, "ready" to true, "active" to true, "carMac" to config.carMac,
+            "carAddrType" to addr, "keySlot" to config.keySlot, "dkLen" to config.dkHex.length / 2,
+            "protocol" to config.protocol, "expireTime" to config.expireTime)
+        verifiedWrite("dk", "application/json; charset=utf-8", payload.toString().toByteArray(Charsets.UTF_8),
+            canonical, expected)
+        return DkStatus(true, true, true, config.carMac, addr, config.keySlot, config.dkHex.length / 2,
+            config.protocol, config.expireTime, "dk")
     }
 
     fun testDkAuth(): DkAuthResult {
@@ -298,6 +355,7 @@ internal class Esp32LegacyClient(
         contentType: String? = null,
         length: Int = 0,
         readTimeoutMs: Int = 8_000,
+        proof: String? = null,
         body: ((OutputStream) -> Unit)? = null,
         read: (InputStream) -> T
     ): T {
@@ -316,6 +374,7 @@ internal class Esp32LegacyClient(
                 http.doOutput = true
                 http.setRequestProperty("X-QCBY-Local", "1")
                 http.setRequestProperty("Content-Type", contentType)
+                if (proof != null) http.setRequestProperty("X-QCBY-Write", proof)
                 http.setFixedLengthStreamingMode(length)
                 http.outputStream.use(body)
             }
@@ -325,9 +384,9 @@ internal class Esp32LegacyClient(
         } catch (error: BoardError) {
             throw error
         } catch (_: SocketTimeoutException) {
-            throw BoardError("连接开发板超时，请检查网络后重试。")
+            throw BoardError("连接开发板超时，请检查网络后重试。", connectionLost = true)
         } catch (_: IOException) {
-            throw BoardError("无法与开发板通信，请检查 Wi-Fi 和目标 IP。")
+            throw BoardError("无法与开发板通信，请检查 Wi-Fi 和目标 IP。", connectionLost = true)
         } finally {
             connection?.disconnect()
         }
@@ -363,6 +422,7 @@ internal class Esp32LegacyClient(
     }
 
     companion object {
+        private val random = SecureRandom()
         const val SEED_SIZE = 262_272
         private val SEED_MAGIC = "BYDSEED1".toByteArray(Charsets.US_ASCII)
     }
