@@ -91,6 +91,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\pc-flasher\build_exe.ps1
 
 仅为本人有权管理的车辆配网。请在可信网络操作，勿公开串口输出、授权二维码或带凭据的截图。首次上车请在现场确认锁车与解锁结果。
 
+本项目的原创代码和文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。除第 2 条列明的 Anthropic 及其他受限对象外，使用者可按许可条款使用、修改、分发和商用。分发时须保留版权声明和许可文本，衍生作品也须遵守第 2 条的限制。
+
+第三方代码、依赖和素材沿用各自的许可及版权声明。
+
 ## 参考项目与致谢
 
 感谢以下项目的作者和贡献者。
