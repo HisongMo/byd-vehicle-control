@@ -91,4 +91,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\pc-flasher\build_exe.ps1
 
 仅为本人有权管理的车辆配网。请在可信网络操作，勿公开串口输出、授权二维码或带凭据的截图。首次上车请在现场确认锁车与解锁结果。
 
-比亚迪账号协议及 WBSK 实现沿用 `byd-android`，见 [MIT 许可声明](gateway/src/main/resources/META-INF/licenses/byd-android-MIT.txt)。
+## 参考项目与致谢
+
+感谢以下项目的作者和贡献者。
+
+| 项目 | 本项目如何使用或参考 |
+| --- | --- |
+| [Qcby/Bydkz](https://github.com/Qcby/Bydkz) | 初期参考其靠近解锁、远离锁车、蓝牙信号阈值和操作冷却设置。 |
+| [BYD Vehicle Bridge（byd-android）](https://github.com/fm1223/byd-android) | Linux 网关沿用其比亚迪中国区账号协议和 WBSK 实现，保留了 [MIT 许可声明](gateway/src/main/resources/META-INF/licenses/byd-android-MIT.txt)。 |
+| [lejw0925/byd-China](https://github.com/lejw0925/byd-China) | 据 [byd-android 的第三方声明](https://github.com/fm1223/byd-android/blob/master/THIRD_PARTY_NOTICES.md)，其中国区协议和 WBSK 实现参考了该项目的 `pybyd_china` 模块。 |
+| [CodeWithQingZ/byd-ble-key](https://github.com/CodeWithQingZ/byd-ble-key) | 固件参考其蓝牙门锁状态解析和微动开关字段处理，独立实现了[门锁核验](firmware/pppos-probe/README.md#门锁核验)与微动能力检测方案。 |
+
+调研原车门把手微动开关时，还参考了 [BY KEY 的更新日志](https://github.com/muleos/BYKEY-release/blob/main/CHANGELOG.md)和 [CarKey Firmware 的 CAN 监听方案](https://github.com/w-async-owl/carkey-firmware)。本套件通过蓝牙只读检测微动信号，无需接入车辆 CAN 总线。
+
+固件基于 [ESP-IDF](https://github.com/espressif/esp-idf) 开发。Windows 助手使用 [esptool](https://github.com/espressif/esptool) 刷写固件，并使用 [Unicorn](https://github.com/unicorn-engine/unicorn) 运行扫码授权所需的 ARM64 代码。Android 助手使用 [esp-flasher-stub](https://github.com/espressif/esp-flasher-stub/releases/tag/v1.0.0) 的刷写程序，详见[许可说明](app/src/main/assets/esptool-stubs/README.md)。
