@@ -109,3 +109,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\pc-flasher\build_exe.ps1
 调研原车门把手微动开关时，还参考了 [BY KEY 的更新日志](https://github.com/muleos/BYKEY-release/blob/main/CHANGELOG.md)和 [CarKey Firmware 的 CAN 监听方案](https://github.com/w-async-owl/carkey-firmware)。本套件通过蓝牙只读检测微动信号，无需接入车辆 CAN 总线。
 
 固件基于 [ESP-IDF](https://github.com/espressif/esp-idf) 开发。Windows 助手使用 [esptool](https://github.com/espressif/esptool) 刷写固件，并使用 [Unicorn](https://github.com/unicorn-engine/unicorn) 运行扫码授权所需的 ARM64 代码。Android 助手使用 [esp-flasher-stub](https://github.com/espressif/esp-flasher-stub/releases/tag/v1.0.0) 的刷写程序，详见[许可说明](app/src/main/assets/esptool-stubs/README.md)。
+
+本项目由作者主导设计与实车验证，并借助 **Google Antigravity / Gemini**、**OpenAI GPT / Codex** 与 **DeepSeek** 协作完成代码开发、调试与文档编写。
