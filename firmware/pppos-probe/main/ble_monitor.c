@@ -49,6 +49,7 @@
 #define BLE_FLAG_UNLOCK_AC (1u << 6)
 #define BLE_FLAG_MICRO (1u << 7)
 #define BLE_STAY_NVS_KEY "stay_minutes"
+#define BLE_AC_OFF_NVS_KEY "unlock_ac_off"
 #define BLE_VALID_EPOCH_SEC INT64_C(1700000000)
 
 #define BLE_UUID_HID_SVC 0x1812
@@ -361,6 +362,10 @@ static bool save_config_nvs_locked(void)
 
     esp_err_t err = nvs_set_blob(ble_nvs, "config", &rec, sizeof(rec));
     memset(&rec, 0, sizeof(rec));
+    if (err == ESP_OK) {
+        uint8_t ac_off = (state.config.auto_unlock && state.config.auto_unlock_ac && state.config.auto_unlock_ac_off) ? 1u : 0u;
+        err = nvs_set_u8(ble_nvs, BLE_AC_OFF_NVS_KEY, ac_off);
+    }
     if (err == ESP_OK) err = nvs_commit(ble_nvs);
     state.config_saved = (err == ESP_OK);
     if (err != ESP_OK) {
@@ -436,6 +441,9 @@ static void load_legacy_config(void)
     if (is_v5 && (flags & BLE_FLAG_POWER_09)) state.config.power_off_cmd = BYD_CMD_POWER_OFF_ALT;
     state.config.dk_auto_preconnect = is_v5 && (flags & BLE_FLAG_DK_AUTO_PRECONNECT);
     state.config.auto_unlock_ac = state.config.auto_unlock && is_v5 && (flags & BLE_FLAG_UNLOCK_AC);
+    uint8_t saved_ac_off = 0;
+    state.config.auto_unlock_ac_off = state.config.auto_unlock_ac &&
+        nvs_get_u8(ble_nvs, BLE_AC_OFF_NVS_KEY, &saved_ac_off) == ESP_OK && saved_ac_off == 1u;
     if (is_v5 && (raw.v4.close_window_cmd == 0x0c || raw.v4.close_window_cmd == 0x0b)) {
         state.config.auto_lock_power_off = raw.v4.auto_lock_power_off == 1;
         state.config.auto_lock_close_windows = raw.v4.auto_lock_close_windows == 1;
@@ -458,7 +466,7 @@ static void mirror_first_locked(void)
     memcpy(state.config.irk, d->irk, sizeof(d->irk));
     state.config.has_irk = d->has_irk;
     if (!any_irk_locked()) state.config.micro_enabled = false;
-    if (!state.devices.count) state.config.auto_unlock = state.config.auto_lock = state.config.auto_unlock_ac = false;
+    if (!state.devices.count) state.config.auto_unlock = state.config.auto_lock = state.config.auto_unlock_ac = state.config.auto_unlock_ac_off = false;
 }
 
 static bool persist_list_locked(const ble_devices_t *next)
@@ -675,6 +683,7 @@ static void prepare_trigger_locked(ble_crossing_t crossing, int rssi, bool signa
         .device = lock ? state.departure_slot : state.last_slot,
         .dk_auto_preconnect = state.config.dk_auto_preconnect,
         .auto_unlock_ac = !lock && !signal_loss && state.config.auto_unlock && state.config.auto_unlock_ac,
+        .auto_unlock_ac_off = !lock && !signal_loss && state.config.auto_unlock && state.config.auto_unlock_ac && state.config.auto_unlock_ac_off,
         .approach_generation = state.approach_generation,
         .power_cmd = power ? state.config.power_off_cmd : 0,
         .window_cmd = windows ? state.config.close_window_cmd : 0,
@@ -2303,7 +2312,7 @@ esp_err_t ble_monitor_bind(const char *address, const char *name)
 
 esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
                                int near, int far, int cooldown_seconds,
-                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac, bool micro_enabled,
+                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac, bool unlock_ac_off, bool micro_enabled,
                                bool power_off, uint8_t power_cmd, bool close_windows, uint8_t window_cmd,
                                const char **error_message)
 {
@@ -2329,6 +2338,7 @@ esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_r
         return ESP_ERR_INVALID_ARG;
     }
     unlock_ac = auto_unlock && unlock_ac;
+    unlock_ac_off = unlock_ac && unlock_ac_off;
     const ble_automation_config_t *old = &state.config;
     bool new_lock_policy = old->auto_lock != auto_lock || old->dry_run != dry_run;
     bool thresholds_changed = old->near != near || old->far != far || old->near_samples != near_samples;
@@ -2339,6 +2349,7 @@ esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_r
                           old->cooldown_seconds != cooldown_seconds;
     if (state.config_saved && !policy_changed && old->auto_lock_power_off == power_off &&
             old->dk_auto_preconnect == dk_auto_preconnect && old->auto_unlock_ac == unlock_ac &&
+            old->auto_unlock_ac_off == unlock_ac_off &&
             old->power_off_cmd == power_cmd && old->auto_lock_close_windows == close_windows &&
             old->close_window_cmd == window_cmd) {
         xSemaphoreGive(ble_mutex);
@@ -2346,6 +2357,7 @@ esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_r
     }
     state.config.dk_auto_preconnect = dk_auto_preconnect;
     state.config.auto_unlock_ac = unlock_ac;
+    state.config.auto_unlock_ac_off = unlock_ac_off;
     state.config.micro_enabled = micro_enabled;
     state.config.auto_lock_power_off = power_off;
     state.config.power_off_cmd = power_cmd;
@@ -2358,6 +2370,7 @@ esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_r
         state.config.micro_enabled = false;
         state.config.auto_unlock = false;
         state.config.auto_unlock_ac = false;
+        state.config.auto_unlock_ac_off = false;
         state.config.auto_lock = false;
     }
     // Invalidate already prepared commands, never turn a settings save into a

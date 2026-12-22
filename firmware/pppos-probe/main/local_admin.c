@@ -323,6 +323,7 @@ static void add_ble_config(cJSON *ble_json, const ble_monitor_status_t *ble, boo
     cJSON_AddBoolToObject(ble_json, "microEnabled", cfg->micro_enabled);
     cJSON_AddBoolToObject(ble_json, "autoUnlock", cfg->auto_unlock);
     cJSON_AddBoolToObject(ble_json, "autoUnlockAc", cfg->auto_unlock_ac);
+    cJSON_AddBoolToObject(ble_json, "autoUnlockAcOff", cfg->auto_unlock_ac_off);
     cJSON_AddBoolToObject(ble_json, "dkAutoPreconnect", cfg->dk_auto_preconnect);
     cJSON_AddBoolToObject(ble_json, "autoLock", cfg->auto_lock);
     cJSON_AddBoolToObject(ble_json, "dryRun", cfg->dry_run);
@@ -923,6 +924,7 @@ static esp_err_t ble_config(httpd_req_t *req)
     const cJSON *auto_unlock = cJSON_GetObjectItemCaseSensitive(root, "autoUnlock");
     const cJSON *micro = cJSON_GetObjectItemCaseSensitive(root, "microEnabled");
     const cJSON *unlock_ac = cJSON_GetObjectItemCaseSensitive(root, "autoUnlockAc");
+    const cJSON *unlock_ac_off = cJSON_GetObjectItemCaseSensitive(root, "autoUnlockAcOff");
     const cJSON *dk_preconnect = cJSON_GetObjectItemCaseSensitive(root, "dkAutoPreconnect");
     const cJSON *auto_lock = cJSON_GetObjectItemCaseSensitive(root, "autoLock");
     const cJSON *dry_run = cJSON_GetObjectItemCaseSensitive(root, "dryRun");
@@ -943,6 +945,7 @@ static esp_err_t ble_config(httpd_req_t *req)
     bool parsed = (!micro || cJSON_IsBool(micro)) && power_cmd && code && (!power || cJSON_IsBool(power)) && (!windows || cJSON_IsBool(windows)) &&
                   cJSON_IsBool(auto_unlock) && cJSON_IsBool(auto_lock) &&
                   (!dk_preconnect || cJSON_IsBool(dk_preconnect)) && (!unlock_ac || cJSON_IsBool(unlock_ac)) &&
+                  (!unlock_ac_off || cJSON_IsBool(unlock_ac_off)) &&
                   cJSON_IsBool(dry_run) && timeout_ok && samples_ok &&
                   json_int(root, "near", &near) &&
                   json_int(root, "far", &far) &&
@@ -953,6 +956,7 @@ static esp_err_t ble_config(httpd_req_t *req)
         near, far, cooldown, sig_timeout, near_samples,
         dk_preconnect ? cJSON_IsTrue(dk_preconnect) : ble.config.dk_auto_preconnect,
         unlock_ac ? cJSON_IsTrue(unlock_ac) : ble.config.auto_unlock_ac,
+        unlock_ac_off ? cJSON_IsTrue(unlock_ac_off) : ble.config.auto_unlock_ac_off,
         micro ? cJSON_IsTrue(micro) : ble.config.micro_enabled,
         power ? cJSON_IsTrue(power) : ble.config.auto_lock_power_off, power_cmd,
         windows ? cJSON_IsTrue(windows) : ble.config.auto_lock_close_windows, code, &error_message) : ESP_ERR_INVALID_ARG;

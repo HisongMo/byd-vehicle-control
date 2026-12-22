@@ -27,6 +27,7 @@ typedef enum {
 
 typedef enum {
     BYD_CMD_AC_ON = 0x03,
+    BYD_CMD_AC_OFF = 0x04,
     BYD_CMD_UNLOCK = 0x05,
     BYD_CMD_LOCK = 0x07,
     BYD_CMD_POWER_OFF = 0x08,
@@ -47,7 +48,7 @@ static inline bool byd_power_command(uint8_t cmd)
 
 static inline bool byd_extra_command(uint8_t cmd)
 {
-    return cmd == BYD_CMD_AC_ON || byd_power_command(cmd) ||
+    return cmd == BYD_CMD_AC_ON || cmd == BYD_CMD_AC_OFF || byd_power_command(cmd) ||
            cmd == BYD_CMD_CLOSE_WINDOWS || cmd == BYD_CMD_CLOSE_WINDOWS_ALT;
 }
 

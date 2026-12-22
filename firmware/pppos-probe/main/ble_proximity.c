@@ -154,6 +154,7 @@ bool ble_config_bind_paired(ble_automation_config_t *config, const char *address
     if (changed || normalized[0] == '\0') {
         config->auto_unlock = false;
         config->auto_unlock_ac = false;
+        config->auto_unlock_ac_off = false;
         config->micro_enabled = false;
         config->auto_lock = false;
     }

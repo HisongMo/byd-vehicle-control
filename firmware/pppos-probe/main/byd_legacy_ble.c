@@ -1372,6 +1372,34 @@ static const char *unlock_ac(const ble_auto_request_t *automatic, const char *un
     }
     if (result == BLE_CTRL_OK) {
         event_log_add("ctrl", 'I', "自动开空调 · 已收到回执，运行状态未核实");
+        if (automatic->auto_unlock_ac_off) {
+            int64_t off_deadline = now_ms() + 6000;
+            if (delay_with_budget(1500, off_deadline) && !cancelled(request.epoch) && atomic_load(&car_connected)) {
+                uint8_t off_status = 0;
+                const char *off_why = NULL;
+                byd_ble_result_t off_res;
+                if (request.dk) {
+                    byd_dk_result_t off_extra = {0};
+                    off_res = dk_control(NULL, BYD_CMD_AC_OFF, NULL, "ac_off", off_deadline, &off_extra, &off_status);
+                    off_why = off_extra.message;
+                } else {
+                    attempt_t off_extra = {.cached = session.cached};
+                    off_res = send_control(NULL, key, BYD_CMD_AC_OFF, NULL, "ac_off", off_deadline, &off_extra, &off_status);
+                    off_why = off_extra.reason;
+                }
+                if (off_res == BLE_CTRL_OK) {
+                    event_log_add("ctrl", 'I', "自动关空调 · 已收到回执 (0x04)");
+                } else if (off_res == BLE_CTRL_REJECTED) {
+                    event_log_add("ctrl", 'W', "自动关空调 · 车机拒绝 0x%02X", off_status);
+                } else if (off_res == BLE_CTRL_TX_NO_ACK) {
+                    event_log_add("ctrl", 'W', "自动关空调 · 未收到回执，不补发");
+                } else {
+                    event_log_add("ctrl", 'W', "自动关空调 · 未发送 (%s)", off_why ? off_why : "ble_cancelled");
+                }
+            } else {
+                event_log_add("ctrl", 'W', "自动关空调 · 跳过 (连接已断开)");
+            }
+        }
         return "acknowledged";
     }
     if (result == BLE_CTRL_REJECTED) {
@@ -2091,6 +2119,7 @@ static const char *step_label(byd_command_t cmd)
 {
     switch (cmd) {
     case BYD_CMD_AC_ON: return "开空调";
+    case BYD_CMD_AC_OFF: return "关空调";
     case BYD_CMD_POWER_OFF_ALT:
     case BYD_CMD_POWER_OFF: return "熄火";
     case BYD_CMD_LOCK: return "锁车";

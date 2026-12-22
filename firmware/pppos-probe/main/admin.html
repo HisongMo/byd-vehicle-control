@@ -392,6 +392,10 @@
                 <span>解锁后自动开空调<span class="switch-desc">靠近时收到蓝牙解锁成功回执就尝试开启。未上报锁态也执行，确认仍锁定时跳过。</span></span>
                 <input id="auto-unlock-ac" type="checkbox" disabled>
               </label>
+              <label class="switch-row" id="auto-unlock-ac-off-row" for="auto-unlock-ac-off" hidden>
+                <span>触发自动打开空调指令后自动关空调<span class="switch-desc">开空调收到回执后，隔约 1.5 秒自动发送一次关空调 (0x04)。</span></span>
+                <input id="auto-unlock-ac-off" type="checkbox" disabled>
+              </label>
             </div>
             <label class="switch-row" id="dk-preconnect-row" for="auto-dk-preconnect" hidden>
               <span>DK 自动解锁预连提速<span class="switch-desc">关闭时，达到靠近阈值后再连接车机并鉴权。开启可复用预连接，缩短等待时间。</span></span>
@@ -918,6 +922,10 @@
 
     function updateButtons() {
       byId('auto-unlock-ac').disabled = mutationInProgress || !byId('auto-unlock').checked;
+      const showAcOff = byId('auto-unlock').checked && byId('auto-unlock-ac').checked;
+      byId('auto-unlock-ac-off-row').hidden = !showAcOff;
+      if (!showAcOff) byId('auto-unlock-ac-off').checked = false;
+      byId('auto-unlock-ac-off').disabled = mutationInProgress || !showAcOff;
       byId('refresh').disabled = mutationInProgress || !refreshAvailable;
       byId('clear').disabled = mutationInProgress || !configured;
       byId('forget').disabled = mutationInProgress || !wifiConfigured;
@@ -1362,7 +1370,7 @@
       byId('auto-mode').dataset.tone = staying ? 'warn' : !autoOn ? 'muted' : ble.dryRun ? 'warn' : 'ok';
 
       byId('dk-preconnect-row').hidden = activeKey !== 'dk';
-      const configKey = [Boolean(bleBoundAddress), ble.microEnabled, ble.autoUnlock, ble.autoUnlockAc, ble.dkAutoPreconnect, ble.autoLock, ble.dryRun,
+      const configKey = [Boolean(bleBoundAddress), ble.microEnabled, ble.autoUnlock, ble.autoUnlockAc, ble.autoUnlockAcOff, ble.dkAutoPreconnect, ble.autoLock, ble.dryRun,
         ble.autoLockPowerOff, ble.powerOffCmd, ble.autoLockCloseWindows, ble.closeWindowCmd,
         ble.near, ble.far, ble.cooldownSeconds, ble.signalTimeoutSeconds, ble.nearSamples].join('|');
       if (configKey !== lastBleConfigKey) {
@@ -1370,6 +1378,7 @@
         byId('micro-enabled').checked = Boolean(ble.microEnabled);
         byId('auto-unlock').checked = Boolean(ble.autoUnlock);
         byId('auto-unlock-ac').checked = Boolean(ble.autoUnlock && ble.autoUnlockAc);
+        byId('auto-unlock-ac-off').checked = Boolean(ble.autoUnlock && ble.autoUnlockAc && ble.autoUnlockAcOff);
         byId('auto-dk-preconnect').checked = Boolean(ble.dkAutoPreconnect);
         byId('auto-lock').checked = Boolean(ble.autoLock);
         byId('auto-power').checked = Boolean(ble.autoLockPowerOff);
@@ -2133,12 +2142,20 @@
       if (byId('micro-enabled').checked) {
         byId('auto-unlock').checked = false;
         byId('auto-unlock-ac').checked = false;
+        byId('auto-unlock-ac-off').checked = false;
       }
       updateButtons();
     });
     byId('auto-unlock').addEventListener('change', () => {
       if (byId('auto-unlock').checked) byId('micro-enabled').checked = false;
-      if (!byId('auto-unlock').checked) byId('auto-unlock-ac').checked = false;
+      if (!byId('auto-unlock').checked) {
+        byId('auto-unlock-ac').checked = false;
+        byId('auto-unlock-ac-off').checked = false;
+      }
+      updateButtons();
+    });
+    byId('auto-unlock-ac').addEventListener('change', () => {
+      if (!byId('auto-unlock-ac').checked) byId('auto-unlock-ac-off').checked = false;
       updateButtons();
     });
     byId('auto-form').addEventListener('submit', event => {
@@ -2146,6 +2163,7 @@
       const microEnabled = byId('micro-enabled').checked;
       const autoUnlock = Boolean(byId('auto-unlock').checked);
       const autoUnlockAc = autoUnlock && byId('auto-unlock-ac').checked;
+      const autoUnlockAcOff = autoUnlockAc && byId('auto-unlock-ac-off').checked;
       const dkAutoPreconnect = Boolean(byId('auto-dk-preconnect').checked);
       const autoLock = Boolean(byId('auto-lock').checked);
       const dryRun = Boolean(byId('auto-dry-run').checked);
@@ -2185,7 +2203,7 @@
       const autoLockCloseWindows = byId('auto-windows').checked;
       const powerOffCmd = byId('power-cmd').value;
       const closeWindowCmd = byId('window-cmd').value;
-      send('/api/ble/config', JSON.stringify({ microEnabled, autoUnlock, autoUnlockAc, autoLock, dryRun, near, far, cooldown, signalTimeout,
+      send('/api/ble/config', JSON.stringify({ microEnabled, autoUnlock, autoUnlockAc, autoUnlockAcOff, autoLock, dryRun, near, far, cooldown, signalTimeout,
         nearSamples, dkAutoPreconnect, autoLockPowerOff, powerOffCmd, autoLockCloseWindows, closeWindowCmd }), note, 'auto-result');
     });
     byId('stay-minutes').addEventListener('input', () => { byId('stay-result').textContent = ''; });

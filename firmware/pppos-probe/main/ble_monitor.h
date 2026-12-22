@@ -93,7 +93,7 @@ void ble_monitor_pair_stop(void);
 esp_err_t ble_monitor_bind(const char *address, const char *name);
 esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
                                int near, int far, int cooldown_seconds,
-                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac, bool micro_enabled,
+                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac, bool unlock_ac_off, bool micro_enabled,
                                bool power_off, uint8_t power_cmd, bool close_windows, uint8_t window_cmd,
                                const char **error_message);
 bool ble_monitor_can_submit_auto(const ble_auto_request_t *automatic, const char *action, const char **reason);

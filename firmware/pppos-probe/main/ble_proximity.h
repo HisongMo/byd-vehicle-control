@@ -30,6 +30,7 @@ typedef struct {
     bool lock;
     bool dk_auto_preconnect; // Snapshot for the DK unlock executor. No effect on locking.
     bool auto_unlock_ac; // Opt-in, only for the current approach.
+    bool auto_unlock_ac_off; // Send AC off (0x04) right after AC on ack.
     uint8_t device;
     uint8_t retries; // Only definite pre-transmission failures can consume this budget.
     int64_t deadline_us;
@@ -80,6 +81,7 @@ typedef struct {
     bool dry_run;
     bool dk_auto_preconnect;
     bool auto_unlock_ac;
+    bool auto_unlock_ac_off;
     bool micro_enabled; // Opt-in, exclusive with proximity unlock.
     bool auto_lock_power_off;
     bool auto_lock_close_windows;
