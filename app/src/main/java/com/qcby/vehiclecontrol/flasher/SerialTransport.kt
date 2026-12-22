@@ -101,11 +101,28 @@ internal fun maskedCredential(value: String, visible: Boolean = false): String =
 
 internal fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
-internal fun checkedRead(count: Int, elapsedMs: Long, timeoutMs: Int): Int {
-    if (count >= 0) return count
-    // Android bulkTransfer also returns -1 on timeout.
-    if (count == -1 && elapsedMs >= timeoutMs) return 0
-    throw FlasherError("USB 读取失败，请重新连接设备。")
+/** One guard per open port. A negative bulk read need not mean the board disappeared. */
+internal class UsbReadGuard(private val driver: UsbDriverKind, private val deviceResponds: () -> Boolean) {
+    private var immediateErrors = 0
+
+    fun checkedRead(count: Int, elapsedMs: Long, timeoutMs: Int): Int {
+        if (count >= 0) {
+            immediateErrors = 0
+            return count
+        }
+        // Some hosts return -1 slightly early, especially during the 10 ms input drain.
+        // Only a timed read can represent an idle port. Never retry writes here.
+        if ((count == -1 || count == -110) && timeoutMs > 0) {
+            if (elapsedMs >= timeoutMs) {
+                immediateErrors = 0
+                return 0
+            }
+            // A working control endpoint alone cannot rule out a stalled bulk endpoint.
+            if (elapsedMs * 2 < timeoutMs) immediateErrors++ else immediateErrors = 0
+            if (immediateErrors <= 2 && deviceResponds()) return 0
+        }
+        throw UsbReadError("USB 读取失败（${driver.displayHint}，返回 $count，${elapsedMs}/${timeoutMs} ms）。请关闭其他串口应用，重新插拔 OTG 后再试。")
+    }
 }
 
 internal interface SerialConnection : AutoCloseable {
@@ -137,5 +154,7 @@ internal interface SerialDeviceProvider {
 }
 
 internal open class FlasherError(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+internal class UsbReadError(message: String) : FlasherError(message)
 
 internal class UsbPermissionError(message: String) : FlasherError(message)

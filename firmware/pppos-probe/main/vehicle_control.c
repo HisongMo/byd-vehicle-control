@@ -78,18 +78,29 @@ static void report_result(const vehicle_command_t *command, const char *channel,
 {
     const char *source = command->automatic.presence_session ? "自动" : "手动";
     char level = strcmp(state, "confirmed") == 0 ? 'I' : 'W';
-    if (strcmp(channel, "ble") == 0 && strcmp(state, "acknowledged") == 0) {
+    bool ack_only = !strcmp(state, "acknowledged");
+    if (!strcmp(channel, "ble") && (ack_only || !strcmp(state, "confirmed") || !strcmp(state, "unconfirmed"))) {
         byd_legacy_progress_t progress;
         byd_legacy_get_progress(&progress);
-        event_log_add_critical("ctrl", 'I', "%s%s [ble] 收到回执，门锁未核实 cmd=%02X status=01 %s %" PRId64 "ms",
-                               source, action_label(command->action),
-                               !strcmp(command->action, "unlock") ? BYD_CMD_UNLOCK : BYD_CMD_LOCK,
-                               progress.preconn_hit ? "预连" : "新连", progress.last_ms);
-    } else if (strcmp(channel, "ble") == 0 && (!strcmp(state, "confirmed") || !strcmp(state, "unconfirmed"))) {
         bool wanted_unlock = strcmp(command->action, "unlock") == 0;
         bool unlocked = !strcmp(state, "confirmed") ? wanted_unlock : !wanted_unlock;
-        const char *detail = unlocked ? "门锁核验 · 已解锁" : "门锁核验 · 已锁定";
-        event_log_add_critical("ctrl", level, "%s%s [ble] %s", source, action_label(command->action), detail);
+        const char *detail = ack_only ? "收到回执，门锁未核实" :
+                             unlocked ? "门锁核验 · 已解锁" : "门锁核验 · 已锁定";
+        if (progress.manual_ack && !command->automatic.presence_session) {
+            // Keep all three milestones in the same 96-byte persistent record.
+            event_log_add_critical("ctrl", ack_only ? 'I' : level,
+                                   "手动%s [ble] %s %s 发送%" PRId64 "ms 回执%" PRId64 "ms 总计%" PRId64 "ms",
+                                   action_label(command->action), ack_only ? "门锁未核实" : detail,
+                                   progress.preconn_hit ? "预连" : "新连", progress.sent_ms, progress.ack_ms,
+                                   esp_timer_get_time() / 1000 - progress.control_started_us / 1000);
+        } else if (ack_only) {
+            event_log_add_critical("ctrl", 'I', "%s%s [ble] %s cmd=%02X status=01 %s %" PRId64 "ms",
+                                   source, action_label(command->action), detail,
+                                   wanted_unlock ? BYD_CMD_UNLOCK : BYD_CMD_LOCK,
+                                   progress.preconn_hit ? "预连" : "新连", progress.last_ms);
+        } else {
+            event_log_add_critical("ctrl", level, "%s%s [ble] %s", source, action_label(command->action), detail);
+        }
     } else if (strcmp(channel, "ble") == 0) {
         // The executor has already persisted the error details.
         event_log_add("ctrl", level, "%s%s [ble] %s (%s)", source, action_label(command->action), state, reason);

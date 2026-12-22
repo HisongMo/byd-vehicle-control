@@ -129,9 +129,10 @@ bool byd_dk_auth_frame(const byd_dk_session_t *session, uint8_t frame[20])
     return seal(session, plain, frame);
 }
 
-bool byd_dk_subscribe_lock(const byd_dk_session_t *session, uint8_t frame[20])
+bool byd_dk_subscribe_status(const byd_dk_session_t *session, uint8_t type, uint8_t frame[20])
 {
-    uint8_t plain[16] = {0xd2, 1, 4, CAR_LOCK, 0};
+    if (type != CAR_PRIMARY && type != CAR_AUX && type != CAR_LOCK) return false;
+    uint8_t plain[16] = {0xd2, 1, 4, type, 0};
     memset(plain + 5, 0xff, 7);
     return seal(session, plain, frame);
 }

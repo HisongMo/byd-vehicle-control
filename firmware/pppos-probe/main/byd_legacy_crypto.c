@@ -114,12 +114,13 @@ void byd_build_pwd_frame(const uint8_t pwd14[14], const uint8_t seed[16], uint8_
     seal_frame(out, seed);
 }
 
-bool byd_legacy_subscribe_lock(const uint8_t seed[16], uint8_t out[20])
+bool byd_legacy_subscribe_status(const uint8_t seed[16], uint8_t type, uint8_t out[20])
 {
+    if (type != CAR_PRIMARY && type != CAR_AUX && type != CAR_LOCK) return false;
     out[2] = 0xd2;
     out[3] = 1;
     out[4] = 4;
-    out[5] = CAR_LOCK;
+    out[5] = type;
     out[6] = 0;
     memset(out + 7, 0xff, 10);
     seal_frame(out, seed);

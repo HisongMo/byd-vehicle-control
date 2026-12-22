@@ -9,6 +9,8 @@
 
 #define BLE_NEARBY_MAX 32
 #define BLE_KEY_NAME_MAX 24
+#define BLE_STAY_DEFAULT_MINUTES 30
+#define BLE_STAY_MAX_MINUTES 1440
 
 typedef struct {
     char address[BLE_ADDR_STR_LEN + 1];
@@ -57,11 +59,14 @@ typedef struct {
     int64_t rssi_age_ms;
     const char *detail;
     int64_t cooldown_remaining;
+    int stay_minutes, stay_remaining_sec;
     bool auto_pending;
     ble_last_event_t last_event;
 } ble_monitor_status_t;
 
 void ble_monitor_start(void);
+void ble_monitor_toggle_stay(void);
+esp_err_t ble_monitor_set_stay_minutes(int minutes);
 void ble_monitor_get_status(ble_monitor_status_t *out);
 size_t ble_monitor_get_devices(ble_nearby_device_t *out, size_t max_count,
                                bool *scanning, const char **scan_state);
@@ -73,18 +78,21 @@ void ble_monitor_pair_stop(void);
 esp_err_t ble_monitor_bind(const char *address, const char *name);
 esp_err_t ble_monitor_update_config(bool auto_unlock, bool auto_lock, bool dry_run,
                                int near, int far, int cooldown_seconds,
-                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac,
+                               int signal_timeout_seconds, int near_samples, bool dk_auto_preconnect, bool unlock_ac, bool micro_enabled,
                                bool power_off, uint8_t power_cmd, bool close_windows, uint8_t window_cmd,
                                const char **error_message);
 bool ble_monitor_can_submit_auto(const ble_auto_request_t *automatic, const char *action, const char **reason);
 bool ble_monitor_can_write_auto(const ble_auto_request_t *automatic, const char *action,
                                 const char **reason, ble_unlock_sample_t *sample);
 void ble_monitor_on_key_change(void);
+void ble_monitor_finish_micro(void);
 void ble_monitor_on_control_update(const char *state, const char *reason, bool pending);
 void ble_monitor_set_wifi_state(bool enabled, bool joining);
 bool ble_monitor_set_ota_scan_paused(bool paused);
 uint32_t ble_monitor_preconnect_session(uint32_t *pause_generation, bool *allow_dk);
 bool ble_monitor_latest_sample(ble_unlock_sample_t *sample);
+// Positive ID of the current authenticated, nearby phone link, or 0.
+int64_t ble_monitor_micro_phone(void);
 bool ble_monitor_pairing(void);
 // These scan operations run on the NimBLE host task.
 bool ble_monitor_car_scan(bool search);

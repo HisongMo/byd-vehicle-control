@@ -25,7 +25,6 @@ typedef struct {
 typedef struct {
     uint32_t config_session;
     uint32_t presence_session;
-    uint32_t near_generation;
     uint32_t approach_generation;
     bool signal_loss;
     bool lock;
@@ -34,7 +33,6 @@ typedef struct {
     uint8_t device;
     uint8_t retries; // Only definite pre-transmission failures can consume this budget.
     int64_t deadline_us;
-    int64_t unlock_not_before_ms; // A marginal single packet must be followed by a new observation.
     uint8_t power_cmd; // Zero skips the pre-lock step.
     uint8_t window_cmd; // Zero skips the post-lock step.
 } ble_auto_request_t;
@@ -61,9 +59,8 @@ typedef struct {
 #define BLE_PROXIMITY_RETRY_MS INT64_C(5000)
 #define BLE_SIGNAL_RESUME_GRACE_MS INT64_C(1000) // two connected RSSI poll intervals
 #define BLE_RETRY_SAMPLE_FRESH_MS INT64_C(1000)
-#define BLE_UNLOCK_SAMPLE_FRESH_MS INT64_C(1000)
-#define BLE_UNLOCK_SAMPLE_WAIT_MS 1000
-#define BLE_UNLOCK_EDGE_DB 3
+#define BLE_AC_SAMPLE_FRESH_MS INT64_C(1000)
+#define BLE_AC_SAMPLE_WAIT_MS 1000
 #define BLE_SCAN_SIGNAL_TIMEOUT_MS INT64_C(12000)
 #define BLE_SCAN_RESTART_AFTER_MS INT64_C(1000)
 
@@ -83,6 +80,7 @@ typedef struct {
     bool dry_run;
     bool dk_auto_preconnect;
     bool auto_unlock_ac;
+    bool micro_enabled; // Opt-in, exclusive with proximity unlock.
     bool auto_lock_power_off;
     bool auto_lock_close_windows;
     uint8_t power_off_cmd;

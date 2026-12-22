@@ -303,6 +303,12 @@ private abstract class BaseAndroidSerialConnection(
     @Volatile protected var currentBaudRate: Int = 115200
     override val baudRate: Int get() = currentBaudRate
     @Volatile private var closed = false
+    private val status = ByteArray(2)
+    private val readGuard = UsbReadGuard(descriptor.driverKind) {
+        // USB standard GET_STATUS (device). Does not consume serial bytes or toggle reset lines.
+        !closed && connection.controlTransfer(UsbConstants.USB_DIR_IN, 0, 0, 0,
+            status, status.size, 100) == status.size
+    }
 
     protected fun claim(iface: UsbInterface) {
         if (!connection.claimInterface(iface, true)) {
@@ -326,12 +332,15 @@ private abstract class BaseAndroidSerialConnection(
         }
     }
 
-    override fun read(dest: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
+    protected fun readBulk(dest: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
         if (closed) throw IOException("USB 串口已关闭。")
         val start = monotonicMs()
         val count = connection.bulkTransfer(readEndpoint, dest, offset, length, timeoutMs)
-        return checkedRead(count, monotonicMs() - start, timeoutMs)
+        return readGuard.checkedRead(count, monotonicMs() - start, timeoutMs)
     }
+
+    override fun read(dest: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+        readBulk(dest, offset, length, timeoutMs)
 
     override fun purgeInput() {
         val junk = ByteArray(1024)
@@ -679,9 +688,7 @@ private class FtdiConnection(
     override fun read(dest: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
         val maxPkt = maxOf(readEndpoint.maxPacketSize, 64)
         val toRead = minOf(rawReadBuf.size, maxOf(maxPkt, ((length / maxOf(1, maxPkt - 2)) + 1) * maxPkt))
-        val start = monotonicMs()
-        val count = connection.bulkTransfer(readEndpoint, rawReadBuf, toRead, timeoutMs)
-        val rawLen = checkedRead(count, monotonicMs() - start, timeoutMs)
+        val rawLen = readBulk(rawReadBuf, 0, toRead, timeoutMs)
         if (rawLen <= 2) return 0
         // Strip the 2-byte FTDI modem status header at the start of every maxPacketSize USB packet.
         var dstPos = offset

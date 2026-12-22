@@ -302,7 +302,7 @@ internal class UsbFlasherPanel(
         }
         helpBody = label(
             "1. 请确认手机已开启 OTG（部分手机需在系统设置中开启 OTG 供电），并使用支持数据传输的线缆。\n" +
-                "2. 如能看到设备但检测芯片失败，可按住开发板 BOOT 键，短按 RESET，再松开 BOOT 后点击「检测芯片」。\n" +
+                "2. 请先断开其他烧录器或串口监视器。检测仍失败时，按住 BOOT，短按 RESET，松开 BOOT 后点「检测芯片」。\n" +
                 "3. 刷入双口固件后，原生 USB 和 UART/COM 口都可以直接配 Wi-Fi，无需换线。旧版固件请使用原生 USB 口。",
             12,
             MUTED
@@ -964,6 +964,15 @@ internal class UsbFlasherPanel(
     }
 
     private fun updateDeviceSummary() {
+        if (step == 1) {
+            val port = currentSelectedDevice()
+            deviceSummary.text = when {
+                port == null -> "等待 USB OTG 开发板连接"
+                busy -> "${port.driverKind.displayHint} · 正在检测芯片"
+                else -> "${port.driverKind.displayHint} · 待检测芯片"
+            }
+            return
+        }
         val parts = ArrayList<String>(3)
         if (detectedChip.isNotEmpty()) parts.add(chipDisplayName(detectedChip))
         if (detectedMac.isNotEmpty()) parts.add(detectedMac)
@@ -972,6 +981,7 @@ internal class UsbFlasherPanel(
     }
 
     private fun updateControls() {
+        if (step == 1) updateDeviceSummary()
         val idle = !busy
         val hasDevice = currentSelectedDevice() != null
         deviceSpinner.isEnabled = idle && devices.isNotEmpty()

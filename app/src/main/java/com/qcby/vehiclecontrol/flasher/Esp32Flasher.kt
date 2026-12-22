@@ -112,6 +112,8 @@ internal class Esp32Flasher(
             val mac = if (!session.secureDownloadMode) {
                 try {
                     session.readMac()
+                } catch (e: UsbReadError) {
+                    throw e
                 } catch (_: IOException) {
                     null
                 }
@@ -361,6 +363,8 @@ internal class Esp32Flasher(
                     for (j in 0 until 7) {
                         val extra = try {
                             readResponse(CMD_SYNC, 80L)
+                        } catch (e: UsbReadError) {
+                            throw e
                         } catch (_: IOException) {
                             break
                         }
@@ -368,6 +372,8 @@ internal class Esp32Flasher(
                     }
                     isStub = allZero
                     return true
+                } catch (e: UsbReadError) {
+                    throw e
                 } catch (_: IOException) {
                     sleepMs(50L)
                 }
@@ -380,6 +386,8 @@ internal class Esp32Flasher(
             // Response payload is 20 bytes: flags(4) + crypt_cnt(1) + key_purposes(7) + chip_id(4) + api_version(4).
             val resp = try {
                 checkCommand("读取安全信息", CMD_GET_SECURITY_INFO, ByteArray(0), respDataLen = 20, timeoutMs = 1500L)
+            } catch (e: UsbReadError) {
+                throw e
             } catch (_: IOException) {
                 null // Older stubs may only support register-based identification.
             }

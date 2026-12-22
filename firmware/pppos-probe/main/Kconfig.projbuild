@@ -10,7 +10,7 @@ menu "QCBY board application"
         default n
 
     config QCBY_BOOT_BUTTON_GPIO
-        int "BOOT button GPIO for Wi-Fi radio toggle"
+        int "BOOT button GPIO for temporary stay and Wi-Fi"
         default 9 if IDF_TARGET_ESP32C3
         default 0 if IDF_TARGET_ESP32S3
         default 0

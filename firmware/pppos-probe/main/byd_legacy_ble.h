@@ -57,6 +57,9 @@ typedef struct {
     const char *last_error;
     const char *auto_ac_result; // Optional follow-up, separate from the door result.
     int64_t last_ms;
+    // Manual door commands only. Both milestones are relative to admission to the queue.
+    int64_t control_started_us, sent_ms, ack_ms;
+    bool manual_ack;
     bool busy;
     bool connected, authenticated, preconn_hit, cached;
 } byd_legacy_progress_t;
@@ -82,7 +85,7 @@ void byd_legacy_preconnect_wake(void);
 bool byd_legacy_begin_settings(void);
 void byd_legacy_end_settings(void);
 void byd_legacy_get_progress(byd_legacy_progress_t *out);
-void byd_legacy_note_channel(const char *channel);
+void byd_legacy_note_channel(const char *channel, int64_t control_started_us);
 byd_ble_result_t byd_ble_probe_unlock(byd_key_family_t family, uint8_t car_addr_type,
                                       const char **reason, uint8_t *status);
 byd_ble_result_t byd_legacy_execute(uint8_t cmd, const ble_auto_request_t *automatic, const char *action,

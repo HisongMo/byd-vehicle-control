@@ -38,6 +38,7 @@ object UsbFlasherUnitTest {
         }
         testFirmwareBundlesAndZipImport()
         testBootloaderHeaderPatching()
+        testUsbReadGuard()
         testEsp32C3DetectAndStubFlash(stubsDir)
         testEsp32S3UartBridgeStubFlashAndChipMismatch(stubsDir)
         testRomFallbackAndAlreadyRunningStub()
@@ -235,6 +236,29 @@ object UsbFlasherUnitTest {
         FlashImage(0x10000, "app.bin", makeFakeEsp32Image(id, 2, 0x2f, false))
     )
 
+    private fun testUsbReadGuard() {
+        var probes = 0
+        var connected = true
+        val guard = UsbReadGuard(UsbDriverKind.CH34X) { probes++; connected }
+        check(guard.checkedRead(64, 1, 100) == 64)
+        check(guard.checkedRead(0, 1, 10) == 0)
+        check(guard.checkedRead(-1, 100, 100) == 0)
+        check(probes == 0)
+        check(guard.checkedRead(-1, 9, 10) == 0)
+        check(guard.checkedRead(-110, 149, 150) == 0)
+        check(probes == 2)
+        connected = false
+        expect<UsbReadError>("CH340") { guard.checkedRead(-1, 9, 10) }
+        expect<UsbReadError> { guard.checkedRead(-1, 1, 100) }
+        connected = true
+        expect<UsbReadError> { guard.checkedRead(-19, 10, 10) }
+        expect<UsbReadError> { guard.checkedRead(-1, 1, 0) }
+        check(guard.checkedRead(4, 0, 150) == 4)
+        repeat(2) { check(guard.checkedRead(-1, 0, 150) == 0) }
+        expect<UsbReadError> { guard.checkedRead(-1, 0, 150) }
+        println("PASS: early timeout, status check, unplugged USB and persistent endpoint failure")
+    }
+
     private fun testEsp32S3UartBridgeStubFlashAndChipMismatch(stubsDir: File) {
         val clock = FakeClock()
         val stubProvider = StubProvider { chip ->
@@ -249,6 +273,34 @@ object UsbFlasherUnitTest {
             serialNumber = null,
             driverKind = UsbDriverKind.CH34X
         )
+
+        // Simulate a CH340 returning -1 before the 10 ms drain deadline, then once during SLIP.
+        val target = FakeEsp32Target(EspChipTarget.ESP32_S3, ByteArray(6), ch340Desc, clock)
+        var connected = true
+        var probes = 0
+        val guarded = object : SerialConnection by target {
+            val guard = UsbReadGuard(ch340Desc.driverKind) { probes++; connected }
+            var first = true
+            override fun purgeInput() {
+                clock.advance(9)
+                check(guard.checkedRead(-1, 9, 10) == 0)
+            }
+            override fun read(dest: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
+                if (first) {
+                    first = false
+                    clock.advance(1)
+                    return guard.checkedRead(-1, 1, timeoutMs)
+                }
+                val before = clock.now
+                val n = target.read(dest, offset, length, timeoutMs)
+                return guard.checkedRead(n, clock.now - before, timeoutMs)
+            }
+        }
+        check(flasher.detect(guarded).chip == "esp32s3" && probes == 2)
+        connected = false
+        expect<UsbReadError> { flasher.detect(guarded) }
+        check(target.erasedRegions.isEmpty() && target.flashMemory.all { it == 0xff.toByte() })
+        println("PASS: CH340 1A86:7523 S3 detection after early drain and SYNC timeout, no flash writes")
 
         // 1. Chip mismatch (C3 firmware targeted at S3 hardware) must abort BEFORE stub/erase/write!
         val mismatchTarget = FakeEsp32Target(
@@ -402,8 +454,6 @@ object UsbFlasherUnitTest {
         }
         check(maskedCredential(LAN_CODE) == maskedCredential(AP_PASSWORD))
         check(maskedCredential(AP_PASSWORD, true) == AP_PASSWORD)
-        check(checkedRead(-1, 100, 100) == 0)
-        expect<FlasherError> { checkedRead(-1, 1, 100) }
         val timer = FakeClock()
         val partial = object : SerialConnection by FakeLineSerial(board, timer, { "" }) {
             var first = true
