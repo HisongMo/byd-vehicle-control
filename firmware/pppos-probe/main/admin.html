@@ -320,6 +320,24 @@
           <p class="ble-event" id="ble-last-event" hidden></p>
         </div>
 
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+          <div class="bar" style="margin-bottom:6px">
+            <div>
+              <strong style="font-size:14px">测距信号波形（中值 + 非对称平滑防抖）</strong>
+              <p class="label" id="ble-wave-meta">关 Wi-Fi 走完两圈再开 Wi-Fi 也能看到完整离线波形</p>
+            </div>
+            <span class="pill" id="ble-wave-count" data-tone="muted">0 点</span>
+          </div>
+          <canvas id="ble-wave-canvas" width="600" height="190" style="width:100%;height:190px;display:block;border-radius:10px;background:#fafbfa;border:1px solid var(--line)"></canvas>
+          <p class="note" style="margin-top:6px">灰线：原始 RSSI ｜ 绿线：防抖后 RSSI ｜ 绿虚线：靠近阈值 ｜ 红虚线：远离阈值 ｜ ▲解锁 ▼锁车</p>
+          <div class="actions" style="margin-top:8px">
+            <button type="button" id="ble-wave-refresh" class="secondary sm">刷新波形</button>
+            <button type="button" id="ble-wave-csv" class="secondary sm">导出 CSV</button>
+            <button type="button" id="ble-wave-clear" class="secondary sm">清空波形</button>
+          </div>
+          <p class="note" id="ble-wave-result" role="status"></p>
+        </div>
+
         <div class="actions">
           <button type="button" id="ble-pair" disabled>开启配对模式</button>
           <button type="button" id="ble-scan" class="secondary" disabled>扫描添加设备</button>
@@ -2275,13 +2293,163 @@
         updateButtons();
       }
     });
+    let lastWaveData = null;
+    function drawWave(data) {
+      const canvas = byId('ble-wave-canvas');
+      if (!canvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = Math.max(280, Math.round(canvas.clientWidth || 560));
+      const cssH = 190;
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+      const pts = (data && Array.isArray(data.points)) ? data.points : [];
+      byId('ble-wave-count').textContent = pts.length + ' 点';
+      const padL = 38, padR = 12, padT = 14, padB = 22;
+      const w = cssW - padL - padR, h = cssH - padT - padB;
+      if (!pts.length) {
+        ctx.fillStyle = '#6f7b77';
+        ctx.font = '13px sans-serif';
+        ctx.fillText('暂无波形采样（手机靠近或已连接后自动记录）', padL, padT + h / 2);
+        byId('ble-wave-meta').textContent = '关 Wi-Fi 走完两圈再开 Wi-Fi 也能看到完整离线波形';
+        return;
+      }
+      let minY = Math.min(data.far - 8, -100), maxY = Math.max(data.near + 10, -45);
+      for (const p of pts) {
+        if (p[1] < minY) minY = p[1] - 3;
+        if (p[2] < minY) minY = p[2] - 3;
+        if (p[1] > maxY) maxY = p[1] + 3;
+        if (p[2] > maxY) maxY = p[2] + 3;
+      }
+      minY = Math.max(-115, Math.floor(minY / 5) * 5);
+      maxY = Math.min(-25, Math.ceil(maxY / 5) * 5);
+      const maxAge = Math.max(10000, pts[0][0]);
+      const xOf = age => padL + w * (1 - age / maxAge);
+      const yOf = r => padT + h * (maxY - r) / Math.max(1, maxY - minY);
+
+      ctx.strokeStyle = '#e7ece9';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#6f7b77';
+      ctx.font = '11px monospace';
+      for (let g = maxY; g >= minY; g -= 10) {
+        const y = yOf(g);
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
+        ctx.fillText(String(g), 4, y + 4);
+      }
+      const spanSec = Math.round(maxAge / 1000);
+      ctx.fillText('-' + spanSec + 's', padL, cssH - 6);
+      ctx.fillText('-' + Math.round(spanSec / 2) + 's', padL + w / 2 - 14, cssH - 6);
+      ctx.fillText('现在', padL + w - 22, cssH - 6);
+
+      const drawThresh = (val, color, label) => {
+        const y = yOf(val);
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
+        ctx.fillStyle = color;
+        ctx.fillText(label + ' ' + val, padL + 4, y - 3);
+        ctx.restore();
+      };
+      drawThresh(data.near, '#16794c', '近');
+      drawThresh(data.far, '#c2410c', '远');
+
+      ctx.strokeStyle = 'rgba(111,123,119,0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      pts.forEach((p, i) => {
+        const x = xOf(p[0]), y = yOf(p[1]);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      ctx.strokeStyle = '#0d7a5f';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      pts.forEach((p, i) => {
+        const x = xOf(p[0]), y = yOf(p[2]);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      for (const p of pts) {
+        const x = xOf(p[0]), y = yOf(p[2]), fl = p[3];
+        if (fl & 8) {
+          ctx.fillStyle = '#16a34a';
+          ctx.beginPath(); ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y + 4); ctx.lineTo(x + 5, y + 4); ctx.closePath(); ctx.fill();
+        } else if (fl & 16) {
+          ctx.fillStyle = '#dc2626';
+          ctx.beginPath(); ctx.moveTo(x, y + 6); ctx.lineTo(x - 5, y - 4); ctx.lineTo(x + 5, y - 4); ctx.closePath(); ctx.fill();
+        }
+      }
+
+      const last = pts[pts.length - 1];
+      let rawMin = last[1], rawMax = last[1], filtMin = last[2], filtMax = last[2];
+      for (const p of pts.slice(-20)) {
+        if (p[1] < rawMin) rawMin = p[1];
+        if (p[1] > rawMax) rawMax = p[1];
+        if (p[2] < filtMin) filtMin = p[2];
+        if (p[2] > filtMax) filtMax = p[2];
+      }
+      byId('ble-wave-meta').textContent =
+        '最新: 原始 ' + last[1] + ' dBm / 防抖 ' + last[2] + ' dBm ｜ 近20点峰谷差: 原始 ' +
+        (rawMax - rawMin) + ' dB → 防抖 ' + (filtMax - filtMin) + ' dB';
+    }
+
+    async function refreshWave() {
+      try {
+        const res = await fetch('/api/ble/wave', { cache: 'no-store' });
+        if (!res.ok) return;
+        lastWaveData = await res.json();
+        drawWave(lastWaveData);
+      } catch (e) {}
+    }
+
+    byId('ble-wave-refresh').addEventListener('click', () => {
+      byId('ble-wave-result').textContent = '';
+      refreshWave();
+    });
+    byId('ble-wave-clear').addEventListener('click', async () => {
+      if (await send('/api/ble/wave/clear', '', '波形记录已清空。', 'ble-wave-result')) {
+        setTimeout(refreshWave, 250);
+      }
+    });
+    byId('ble-wave-csv').addEventListener('click', () => {
+      const pts = (lastWaveData && lastWaveData.points) ? lastWaveData.points : [];
+      if (!pts.length) {
+        byId('ble-wave-result').textContent = '暂无波形数据可导出。';
+        return;
+      }
+      const lines = ['age_ms,raw_rssi,filtered_rssi,connected,state,trigger,slot'];
+      for (const p of pts) {
+        const fl = p[3];
+        const st = (fl & 2) ? 'NEAR' : ((fl & 4) ? 'FAR' : 'MID');
+        const tr = (fl & 8) ? 'UNLOCK' : ((fl & 16) ? 'LOCK' : '');
+        lines.push([p[0], p[1], p[2], (fl & 1) ? 1 : 0, st, tr, p[4]].join(','));
+      }
+      const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'ble-rssi-wave.csv';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      byId('ble-wave-result').textContent = '已导出 ' + pts.length + ' 条采样到 ble-rssi-wave.csv。';
+    });
+
     update();
+    refreshWave();
     let alternate = false;
     setInterval(() => {
       renderStayTime();
       alternate = !alternate;
       if (alternate || microBusy) update();
       if (alternate && activeTab === 'logs') refreshLogs();
+      if (alternate && activeTab === 'ble') refreshWave();
     }, 1000);
   </script>
 </body>

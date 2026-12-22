@@ -1436,6 +1436,41 @@ static esp_err_t update_wifi(httpd_req_t *req)
     return accepted(req);
 }
 
+static esp_err_t ble_wave(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    int64_t now_ms = 0;
+    int near = BLE_DEFAULT_NEAR, far = BLE_DEFAULT_FAR;
+    size_t count = ble_monitor_wave_meta(&now_ms, &near, &far);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "{\"nowMs\":%lld,\"near\":%d,\"far\":%d,\"points\":[",
+                     (long long)now_ms, near, far);
+    if (n <= 0 || httpd_resp_send_chunk(req, buf, (ssize_t)n) != ESP_OK) return ESP_FAIL;
+    bool first = true;
+    for (size_t i = 0; i < count; ++i) {
+        ble_wave_point_t pt;
+        if (!ble_monitor_wave_copy_at(i, &pt)) break;
+        int64_t age = now_ms - pt.at_ms;
+        if (age < 0) age = 0;
+        n = snprintf(buf, sizeof(buf), "%s[%lld,%d,%d,%u,%u]",
+                     first ? "" : ",", (long long)age, (int)pt.raw, (int)pt.filtered,
+                     (unsigned)pt.flags, (unsigned)pt.slot);
+        if (n <= 0 || httpd_resp_send_chunk(req, buf, (ssize_t)n) != ESP_OK) return ESP_FAIL;
+        first = false;
+    }
+    if (httpd_resp_send_chunk(req, "]}", 2) != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t ble_wave_clear(httpd_req_t *req)
+{
+    if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
+    ble_monitor_wave_clear();
+    return accepted(req);
+}
+
 static esp_err_t update_wifi_radio(httpd_req_t *req)
 {
     if (local_http_authorize(req, false) == ACCESS_DENIED) return ESP_FAIL;
@@ -1510,6 +1545,8 @@ void local_admin_start(void)
         { .uri = "/api/ble/config", .method = HTTP_GET, .handler = ble_config },
         { .uri = "/api/ble/config", .method = HTTP_POST, .handler = ble_config },
         { .uri = "/api/ble/stay-duration", .method = HTTP_POST, .handler = stay_duration },
+        { .uri = "/api/ble/wave", .method = HTTP_GET, .handler = ble_wave },
+        { .uri = "/api/ble/wave/clear", .method = HTTP_POST, .handler = ble_wave_clear },
         { .uri = "/api/system/ota", .method = HTTP_POST, .handler = local_ota_upload },
         { .uri = "/api/logs", .method = HTTP_GET, .handler = get_logs },
         { .uri = "/api/logs/clear", .method = HTTP_POST, .handler = clear_logs },

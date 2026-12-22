@@ -112,18 +112,33 @@ typedef struct {
     int64_t seen_at_ms;
 } ble_scan_recovery_t;
 
+#define BLE_RSSI_WIN_SIZE 5
+
+typedef struct {
+    int8_t ring[BLE_RSSI_WIN_SIZE];
+    uint8_t count;
+    uint8_t head;
+    int16_t ema_x10;
+    int64_t last_ms;
+    bool initialized;
+} ble_rssi_filter_t;
+
 typedef struct {
     // Opposite candidates are mutually exclusive. samples/since_ms count
     // consecutive packets and the first packet time for the active zone.
     ble_proximity_logic_t logic;
+    ble_rssi_filter_t filter;
     bool visible;
     bool connected_sample;
     int rssi;
+    int raw_rssi;
     int64_t last_seen_ms, timeout_base_ms;
 } ble_presence_t;
 
 int ble_device_find(const ble_devices_t *list, const char *mac, const uint8_t *irk);
 int ble_device_put(ble_devices_t *list, const char *mac, const char *name, const uint8_t *irk);
+void ble_rssi_filter_reset(ble_rssi_filter_t *f);
+int ble_rssi_filter_push(ble_rssi_filter_t *f, int raw_rssi, int64_t now_ms);
 void ble_presence_observe(ble_presence_t *p, const ble_automation_config_t *cfg, int rssi, int64_t now);
 bool ble_any_near(const ble_presence_t *phones, unsigned count);
 

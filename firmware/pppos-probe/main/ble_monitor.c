@@ -221,6 +221,11 @@ static struct {
     nearby_entry_t *nearby;
     int64_t nearby_expires_ms;
     size_t nearby_count;
+
+    ble_wave_point_t wave[BLE_WAVE_CAPACITY];
+    size_t wave_head;
+    size_t wave_count;
+    int64_t wave_last_ms;
 } state = {
     .scan_state = "idle",
     .pair_state = "idle",
@@ -712,6 +717,7 @@ static bool expire_signal_locked(int64_t now_ms)
         bool near = p->logic.stable == BLE_CROSSING_NEAR;
         p->visible = false;
         ble_proximity_signal_lost(&p->logic);
+        ble_rssi_filter_reset(&p->filter);
         if (near || (state.far_waiting && i == state.departure_slot)) departed_locked(i, true);
     }
     if (visible) return false;
@@ -761,6 +767,10 @@ static bool observe_bound_rssi_locked(int slot, int rssi, const char *source, co
     if (scan_suspended_locked()) return false; // late advertisement after scan cancellation
     expire_signal_locked(now_ms);
     ble_presence_t *p = &state.phones[slot];
+    int raw_rssi = rssi;
+    if (!p->visible) ble_rssi_filter_reset(&p->filter);
+    rssi = ble_rssi_filter_push(&p->filter, raw_rssi, now_ms);
+    p->raw_rssi = raw_rssi;
     bool was_near = p->logic.stable == BLE_CROSSING_NEAR;
     bool occupied = any_near_locked();
     // Waiting for cooldown is not a trigger. Once prepared, a door request
@@ -828,6 +838,24 @@ static bool observe_bound_rssi_locked(int slot, int rssi, const char *source, co
         state.unlock_waiting = false;
         state.logic.next_command_ms = now_ms + state.logic.cooldown_ms;
         prepare_trigger_locked(BLE_CROSSING_NEAR, rssi, false);
+    }
+    uint8_t wave_flags = 0;
+    if (p->connected_sample) wave_flags |= BLE_WAVE_FLAG_CONNECTED;
+    if (p->logic.stable == BLE_CROSSING_NEAR) wave_flags |= BLE_WAVE_FLAG_NEAR;
+    else if (p->logic.stable == BLE_CROSSING_FAR) wave_flags |= BLE_WAVE_FLAG_FAR;
+    if (state.pending_trigger == BLE_CROSSING_NEAR) wave_flags |= BLE_WAVE_FLAG_UNLOCK;
+    else if (state.pending_trigger == BLE_CROSSING_FAR) wave_flags |= BLE_WAVE_FLAG_LOCK;
+    bool wave_important = (wave_flags & (BLE_WAVE_FLAG_UNLOCK | BLE_WAVE_FLAG_LOCK)) || (near != was_near);
+    if (wave_important || state.wave_count == 0 || (now_ms - state.wave_last_ms) >= 200) {
+        ble_wave_point_t *pt = &state.wave[state.wave_head];
+        pt->at_ms = now_ms;
+        pt->raw = (int8_t)(raw_rssi < -127 ? -127 : (raw_rssi > 0 ? 0 : raw_rssi));
+        pt->filtered = (int8_t)(rssi < -127 ? -127 : (rssi > 0 ? 0 : rssi));
+        pt->flags = wave_flags;
+        pt->slot = (uint8_t)slot;
+        state.wave_head = (state.wave_head + 1) % BLE_WAVE_CAPACITY;
+        if (state.wave_count < BLE_WAVE_CAPACITY) state.wave_count++;
+        state.wave_last_ms = now_ms;
     }
     return state.pending_trigger != BLE_CROSSING_NONE;
 }
@@ -2551,5 +2579,41 @@ bool ble_monitor_set_ota_scan_paused(bool paused)
         return true;
     }
     return false;
+}
+
+size_t ble_monitor_wave_meta(int64_t *now_ms_out, int *near_out, int *far_out)
+{
+    if (!ble_mutex) return 0;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    size_t count = state.wave_count;
+    if (now_ms_out) *now_ms_out = now_mono_ms();
+    if (near_out) *near_out = state.config.near;
+    if (far_out) *far_out = state.config.far;
+    xSemaphoreGive(ble_mutex);
+    return count;
+}
+
+bool ble_monitor_wave_copy_at(size_t index, ble_wave_point_t *out)
+{
+    if (!ble_mutex || !out) return false;
+    bool ok = false;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    if (index < state.wave_count) {
+        size_t start = (state.wave_head + BLE_WAVE_CAPACITY - state.wave_count) % BLE_WAVE_CAPACITY;
+        *out = state.wave[(start + index) % BLE_WAVE_CAPACITY];
+        ok = true;
+    }
+    xSemaphoreGive(ble_mutex);
+    return ok;
+}
+
+void ble_monitor_wave_clear(void)
+{
+    if (!ble_mutex) return;
+    xSemaphoreTake(ble_mutex, portMAX_DELAY);
+    state.wave_head = 0;
+    state.wave_count = 0;
+    state.wave_last_ms = 0;
+    xSemaphoreGive(ble_mutex);
 }
 #endif

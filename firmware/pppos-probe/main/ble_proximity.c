@@ -284,6 +284,57 @@ ble_crossing_t ble_proximity_observe(ble_proximity_logic_t *logic, int rssi, int
     return zone;
 }
 
+void ble_rssi_filter_reset(ble_rssi_filter_t *f)
+{
+    memset(f, 0, sizeof(*f));
+}
+
+int ble_rssi_filter_push(ble_rssi_filter_t *f, int raw_rssi, int64_t now_ms)
+{
+    if (raw_rssi < -127) raw_rssi = -127;
+    if (raw_rssi > 0) raw_rssi = 0;
+
+    // Reset after long silence (>5s) so fresh approach has zero cold-start lag.
+    if (!f->initialized || (now_ms - f->last_ms) > 5000) {
+        f->count = 1;
+        f->head = 1 % BLE_RSSI_WIN_SIZE;
+        f->ring[0] = (int8_t)raw_rssi;
+        f->ema_x10 = (int16_t)(raw_rssi * 10);
+        f->last_ms = now_ms;
+        f->initialized = true;
+        return raw_rssi;
+    }
+
+    f->ring[f->head] = (int8_t)raw_rssi;
+    f->head = (uint8_t)((f->head + 1) % BLE_RSSI_WIN_SIZE);
+    if (f->count < BLE_RSSI_WIN_SIZE) f->count++;
+    f->last_ms = now_ms;
+
+    // Median filter (3..5 samples) kills single/double-packet spikes and pocket-occlusion dips.
+    int med = raw_rssi;
+    if (f->count >= 3) {
+        int8_t sorted[BLE_RSSI_WIN_SIZE];
+        for (uint8_t i = 0; i < f->count; ++i) sorted[i] = f->ring[i];
+        for (uint8_t i = 1; i < f->count; ++i) {
+            int8_t key = sorted[i];
+            int j = (int)i - 1;
+            while (j >= 0 && sorted[j] > key) {
+                sorted[j + 1] = sorted[j];
+                j--;
+            }
+            sorted[j + 1] = key;
+        }
+        med = sorted[f->count / 2];
+    }
+
+    // Asymmetric fixed-point EMA: fast rise on approach (alpha=0.6), slower fall on departure/occlusion (alpha=0.3).
+    int target_x10 = med * 10;
+    int alpha = (target_x10 >= f->ema_x10) ? 6 : 3;
+    int num = (int)f->ema_x10 * (10 - alpha) + target_x10 * alpha;
+    f->ema_x10 = (int16_t)((num >= 0 ? (num + 5) : (num - 5)) / 10);
+    return (f->ema_x10 >= 0 ? (f->ema_x10 + 5) : (f->ema_x10 - 5)) / 10;
+}
+
 void ble_presence_observe(ble_presence_t *p, const ble_automation_config_t *cfg, int rssi, int64_t now)
 {
     // Physical presence must keep changing even when the shared command

@@ -11,6 +11,21 @@
 #define BLE_KEY_NAME_MAX 24
 #define BLE_STAY_DEFAULT_MINUTES 30
 #define BLE_STAY_MAX_MINUTES 1440
+#define BLE_WAVE_CAPACITY 240
+
+#define BLE_WAVE_FLAG_CONNECTED (1u << 0)
+#define BLE_WAVE_FLAG_NEAR      (1u << 1)
+#define BLE_WAVE_FLAG_FAR       (1u << 2)
+#define BLE_WAVE_FLAG_UNLOCK    (1u << 3)
+#define BLE_WAVE_FLAG_LOCK      (1u << 4)
+
+typedef struct {
+    int64_t at_ms;
+    int8_t raw;
+    int8_t filtered;
+    uint8_t flags;
+    uint8_t slot;
+} ble_wave_point_t;
 
 typedef struct {
     char address[BLE_ADDR_STR_LEN + 1];
@@ -98,3 +113,7 @@ bool ble_monitor_pairing(void);
 bool ble_monitor_car_scan(bool search);
 int ble_monitor_pause_scan(uint8_t *own_addr_type);
 void ble_monitor_release_scan(void);
+
+size_t ble_monitor_wave_meta(int64_t *now_ms_out, int *near_out, int *far_out);
+bool ble_monitor_wave_copy_at(size_t index, ble_wave_point_t *out);
+void ble_monitor_wave_clear(void);
